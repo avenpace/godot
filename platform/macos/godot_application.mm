@@ -42,6 +42,12 @@ GodotApplication *GodotApp = nil;
 - (void)forceUnbundledWindowActivationHackStep3;
 @end
 
+// Clawku: a play-test the studio runs by itself (CLAWKU_MCP_OFFSCREEN=1) never takes focus from the person's work.
+static bool _clawku_background_run() {
+	const char *v = getenv("CLAWKU_MCP_OFFSCREEN");
+	return v != nullptr && strcmp(v, "1") == 0;
+}
+
 @implementation GodotApplication
 
 - (GodotApplication *)init {
@@ -57,6 +63,12 @@ GodotApplication *GodotApp = nil;
 }
 
 - (void)activateApplication {
+	if (_clawku_background_run()) {
+		// A window without a Dock icon or focus: it draws, the person's current app stays in front.
+		ProcessSerialNumber psn = { 0, kCurrentProcess };
+		(void)TransformProcessType(&psn, kProcessTransformToUIElementApplication);
+		return;
+	}
 	[NSApp activateIgnoringOtherApps:YES];
 	NSString *nsappname = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleName"];
 	const char *bundled_id = getenv("__CFBundleIdentifier");

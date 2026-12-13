@@ -509,6 +509,9 @@ public:
 	bool is_using_accumulated_input();
 
 	void release_pressed_events();
+	// Clawku: a play-test the studio drives keeps what it holds when the window moves or loses focus.
+	bool keep_pressed_events = false;
+	void set_keep_pressed_events(bool p_keep) { keep_pressed_events = p_keep; }
 
 	void set_event_dispatch_function(EventDispatchFunc p_function);
 

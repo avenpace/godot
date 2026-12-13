@@ -1705,7 +1705,7 @@ bool Input::is_using_accumulated_input() {
 
 void Input::release_pressed_events() {
 	// Don't release the events if the application (or the window it's embedded in) is still focused.
-	if (application_focused || embedder_focused) {
+	if (application_focused || embedder_focused || keep_pressed_events) {
 		return;
 	}
 

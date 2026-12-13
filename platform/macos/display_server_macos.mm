@@ -2800,12 +2800,22 @@ void DisplayServerMacOS::window_set_taskbar_progress_state(DisplayServerEnums::P
 	[dock_progress setState:p_state];
 }
 
+// Clawku: a play-test the studio runs by itself (CLAWKU_MCP_OFFSCREEN=1) never takes focus from the person's work.
+static bool _clawku_background_run() {
+	const char *v = getenv("CLAWKU_MCP_OFFSCREEN");
+	return v != nullptr && strcmp(v, "1") == 0;
+}
+
 void DisplayServerMacOS::window_move_to_foreground(DisplayServerEnums::WindowID p_window) {
 	_THREAD_SAFE_METHOD_
 
 	ERR_FAIL_COND(!windows.has(p_window));
 	const WindowData &wd = windows[p_window];
 
+	if (_clawku_background_run()) {
+		[wd.window_object orderFront:nil]; // shown, never focused
+		return;
+	}
 	[[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
 	if (wd.no_focus || wd.is_popup) {
 		if (wd.transient_parent != DisplayServerEnums::INVALID_WINDOW_ID) {
