@@ -453,11 +453,32 @@ void ClawkuMCP::_decide_role() {
 			return;
 		}
 		if (os->has_environment("CLAWKU_MCP_OFFSCREEN") && os->get_environment("CLAWKU_MCP_OFFSCREEN") == "1" && DisplayServer::get_singleton()) {
-			// A play-test the studio runs by itself: the game draws normally, out of the person's sight.
-			DisplayServer::get_singleton()->window_set_position(Point2i(-4000, -4000));
+			// Interactive Studio sessions keep the game on their private display. Automated
+			// play-tests still run outside all displays.
+			DisplayServer *ds = DisplayServer::get_singleton();
+			Point2i position(-4000, -4000);
+			if (os->has_environment("CLAWKU_MCP_WORKSPACE")) {
+				int screen = os->get_environment("CLAWKU_MCP_WORKSPACE").to_int();
+				if (screen >= 0 && screen < ds->get_screen_count()) {
+					Rect2i rect = ds->screen_get_usable_rect(screen);
+					Size2i space = rect.size - Size2i(0, 80);
+					Size2i size = ds->window_get_size();
+					if (size.x > 0 && size.y > 0 && String(GLOBAL_GET("display/window/stretch/mode")) != "disabled") {
+						// Scale a stretch-enabled game to the display without changing its aspect.
+						size = Size2i(Vector2(size) * MIN(float(space.x) / size.x, float(space.y) / size.y) * 0.9f);
+					} else {
+						size = size.min(space);
+					}
+					if (size != ds->window_get_size()) {
+						ds->window_set_size(size);
+					}
+					position = rect.position + Point2i(0, 80) + (space - size) / 2;
+				}
+			}
+			ds->window_set_position(position);
 			Input::get_singleton()->set_keep_pressed_events(true);
 			Input::get_singleton()->set_use_accumulated_input(true); // events queue to the next frame
-			if (EngineDebugger::is_active() && EngineDebugger::get_script_debugger()) {
+			if (!os->has_environment("CLAWKU_MCP_WORKSPACE") && EngineDebugger::is_active() && EngineDebugger::get_script_debugger()) {
 				// Nobody is at the debugger to press Continue: an error is logged and the game plays on.
 				EngineDebugger::get_script_debugger()->set_ignore_error_breaks(true);
 				EngineDebugger::get_script_debugger()->set_skip_breakpoints(true);
@@ -472,6 +493,11 @@ void ClawkuMCP::_decide_role() {
 }
 
 void ClawkuMCP::poll() {
+	// Progress dialogs can run nested main loop iterations (notably Save Scene).
+	// Never dispatch an in-flight request twice or invalidate its connection.
+	if (polling) {
+		return;
+	}
 	frames++;
 	// Input goes through the engine's event queue, delivered at the start of a frame (before the
 	// game's _process reads it), and is let go after real frames, not after calls of this poll.
@@ -490,6 +516,7 @@ void ClawkuMCP::poll() {
 	if (server.is_null()) {
 		return;
 	}
+	polling = true;
 	while (server->is_connection_available()) {
 		Conn c;
 		c.peer = server->take_connection();
@@ -511,6 +538,7 @@ void ClawkuMCP::poll() {
 		}
 		e = next;
 	}
+	polling = false;
 }
 
 void ClawkuMCP::_serve(Conn &p_conn) {
@@ -801,6 +829,9 @@ Dictionary ClawkuMCP::forward(int p_port, const String &p_token, const Dictionar
 	Vector<uint8_t> got;
 	while (OS::get_singleton()->get_ticks_msec() - start < (uint64_t)p_timeout_msec) {
 		peer->poll();
+		if (peer->get_status() != StreamPeerTCP::STATUS_CONNECTED) {
+			break;
+		}
 		int avail = peer->get_available_bytes();
 		if (avail > 0) {
 			int old = got.size();
@@ -808,8 +839,6 @@ Dictionary ClawkuMCP::forward(int p_port, const String &p_token, const Dictionar
 			int n = 0;
 			peer->get_partial_data(got.ptrw() + old, avail, n);
 			got.resize(old + n);
-		} else if (peer->get_status() != StreamPeerTCP::STATUS_CONNECTED) {
-			break;
 		} else {
 			OS::get_singleton()->delay_usec(2000);
 		}

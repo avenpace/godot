@@ -75,6 +75,7 @@ private:
 	Role role = ROLE_UNDECIDED;
 	Ref<TCPServer> server;
 	List<Conn> conns;
+	bool polling = false;
 	Vector<Tool> tools;
 	String token;
 	int port = 0;

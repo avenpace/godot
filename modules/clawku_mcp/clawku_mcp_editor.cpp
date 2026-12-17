@@ -19,11 +19,20 @@
 #include "core/object/class_db.h"
 #include "core/object/editor_language.h"
 #include "core/object/script_language.h"
+#include "core/os/os.h"
 #include "core/version.h"
 #include "editor/editor_interface.h"
 #include "editor/editor_node.h"
 #include "editor/editor_undo_redo_manager.h"
 #include "editor/file_system/editor_file_system.h"
+#include "editor/plugins/editor_plugin.h"
+#include "scene/2d/node_2d.h"
+#include "scene/3d/mesh_instance_3d.h"
+#include "scene/3d/node_3d.h"
+#include "scene/3d/skeleton_3d.h"
+#include "scene/animation/animation_player.h"
+#include "scene/animation/animation_tree.h"
+#include "scene/main/scene_tree.h"
 #include "scene/main/viewport.h"
 #include "scene/resources/packed_scene.h"
 
@@ -53,6 +62,48 @@ static Dictionary _no_scene() {
 }
 
 // ------------------------------------------------------------------ project
+static String _revision(Node *p_root) {
+	if (!p_root) {
+		return String();
+	}
+	EditorUndoRedoManager *ur = EditorUndoRedoManager::get_singleton();
+	const auto &history = ur->get_or_create_history(ur->get_history_id_for_object(p_root));
+	return itos(p_root->get_instance_id()) + ":" + itos(history.undo_redo->get_version()) + ":" +
+			(history.undo_stack.is_empty() ? String("0") : String::num(history.undo_stack.back()->get().timestamp, 6));
+}
+
+static bool _has_unsaved_work() {
+	if (EditorNode::has_unsaved_changes()) {
+		return true;
+	}
+	EditorData &data = EditorNode::get_editor_data();
+	for (int i = 0; i < data.get_edited_scene_count(); i++) {
+		if (EditorNode::get_singleton()->is_scene_unsaved(i)) {
+			return true;
+		}
+	}
+	for (int i = 0; i < data.get_editor_plugin_count(); i++) {
+		if (!data.get_editor_plugin(i)->get_unsaved_status().is_empty()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static Dictionary _workspace_close(const Dictionary &p_args) {
+	if (!OS::get_singleton()->has_environment("CLAWKU_MCP_WORKSPACE")) {
+		return fail("Only a Studio workspace can be closed here.");
+	}
+	if (_ei()->is_playing_scene() || EditorFileSystem::get_singleton()->is_scanning() || _has_unsaved_work()) {
+		return fail("Stop play, wait for import and save all scenes and scripts before closing.");
+	}
+	// Check and quit in the same editor iteration. Never terminate from the idle reaper.
+	SceneTree::get_singleton()->quit();
+	Dictionary d;
+	d["closing"] = true;
+	return d;
+}
+
 static Dictionary _editor_state(const Dictionary &p_args) {
 	Dictionary d;
 	d["project"] = ProjectSettings::get_singleton()->globalize_path("res://");
@@ -62,6 +113,10 @@ static Dictionary _editor_state(const Dictionary &p_args) {
 	d["open_scenes"] = _ei()->get_open_scenes();
 	Node *root = _root();
 	d["current_scene"] = root ? root->get_scene_file_path() : String();
+	d["revision"] = _revision(root);
+	d["can_undo"] = EditorUndoRedoManager::get_singleton()->has_undo();
+	d["can_redo"] = EditorUndoRedoManager::get_singleton()->has_redo();
+	d["unsaved_work"] = _has_unsaved_work();
 	d["unsaved"] = root ? EditorUndoRedoManager::get_singleton()->is_history_unsaved(EditorUndoRedoManager::get_singleton()->get_history_id_for_object(root)) : false;
 	d["playing"] = _ei()->is_playing_scene();
 	d["game_port"] = ClawkuMCP::get_singleton()->get_game_port();
@@ -352,6 +407,8 @@ static Dictionary _get_node(const Dictionary &p_args) {
 		}
 	}
 	Dictionary d = node_view(_root(), n);
+	d["clawku_created"] = n->has_meta("clawku_created") || n->has_meta("clawku_key");
+	d["revision"] = _revision(_root());
 	d["properties"] = props;
 	Array sig;
 	List<MethodInfo> signals;
@@ -489,6 +546,275 @@ static Dictionary _set_properties(const Dictionary &p_args) {
 	return d;
 }
 
+// Check the live scene, ownership and dimensions on the editor thread, in the
+// same call as the undoable change. No intervening tab switch or user edit.
+// The editor owns selection and undo. Studio supplies only a checked, immutable rig revision.
+static void _rig_inventory(Node *p_actor, Node *p_node, Dictionary &r_info) {
+	String path = String(p_actor->get_path_to(p_node));
+	if (p_node->get_scene_file_path().get_extension().to_lower() == "glb") {
+		Dictionary model;
+		model["path"] = path;
+		model["resource"] = p_node->get_scene_file_path();
+		Array(r_info["models"]).push_back(model);
+	}
+	if (Skeleton3D *sk = Object::cast_to<Skeleton3D>(p_node)) {
+		Array bones;
+		for (int i = 0; i < sk->get_bone_count(); i++) {
+			Dictionary b;
+			b["name"] = sk->get_bone_name(i);
+			b["parent"] = sk->get_bone_parent(i);
+			bones.push_back(b);
+		}
+		Dictionary skeleton;
+		skeleton["path"] = path;
+		skeleton["bones"] = bones;
+		Array(r_info["skeletons"]).push_back(skeleton);
+	} else if (AnimationPlayer *ap = Object::cast_to<AnimationPlayer>(p_node)) {
+		LocalVector<StringName> clips;
+		ap->get_animation_list(&clips);
+		for (const StringName &clip : clips) {
+			Array(r_info["clips"]).push_back(String(clip));
+		}
+	} else if (AnimationTree *tree = Object::cast_to<AnimationTree>(p_node)) {
+		if (tree->is_active()) {
+			Array(r_info["active_trees"]).push_back(path);
+		}
+	} else if (MeshInstance3D *mi = Object::cast_to<MeshInstance3D>(p_node)) {
+		Dictionary mesh;
+		mesh["path"] = path;
+		mesh["skinned"] = mi->get_skin().is_valid();
+		if (mi->get_mesh().is_valid()) {
+			Ref<Mesh> m = mi->get_mesh();
+			mesh["surfaces"] = m->get_surface_count();
+			if (m->has_meta("extras")) {
+				Dictionary extras = m->get_meta("extras");
+				mesh["part"] = extras.get("studio_part", Dictionary());
+			}
+		}
+		Array(r_info["meshes"]).push_back(mesh);
+	}
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		_rig_inventory(p_actor, p_node->get_child(i), r_info);
+	}
+}
+
+static Dictionary _rig_inspect(const Dictionary &p_args) {
+	Node *root = _root();
+	if (!root) {
+		return _no_scene();
+	}
+	String path = p_args.get("path", "");
+	Node *actor = nullptr;
+	if (path.is_empty()) {
+		List<Node *> selected = _ei()->get_selection()->get_full_selected_node_list();
+		if (selected.size() != 1) {
+			return fail("Select one 3D actor in the Scene tree or give its relative path.");
+		}
+		actor = selected.front()->get();
+	} else {
+		actor = _node(path);
+	}
+	if (!Object::cast_to<Node3D>(actor) || (actor != root && !root->is_ancestor_of(actor)) ||
+			(!path.is_empty() && path != String(root->get_path_to(actor)))) {
+		return fail("Choose a Node3D in the current scene.");
+	}
+	Dictionary d;
+	d["scene"] = root->get_scene_file_path();
+	d["path"] = String(root->get_path_to(actor));
+	d["revision"] = _revision(root);
+	d["editable"] = actor == root || actor->get_owner() == root;
+	d["created"] = actor->has_meta("clawku_created") || actor->has_meta("clawku_key");
+	d["binding"] = actor->get_meta("studio_rig", Dictionary());
+	Ref<Script> script = actor->get_script();
+	d["script"] = script.is_valid() ? script->get_path() : String();
+	for (const char *key : { "models", "meshes", "skeletons", "clips", "active_trees" }) {
+		d[key] = Array();
+	}
+	_rig_inventory(actor, actor, d);
+	return d;
+}
+
+// Only replace a plain imported visual. Keep scene-owned descendants and user scripts intact.
+static bool _rig_has_edits(Node *p_node, Node *p_root) {
+	Ref<Script> attached = p_node->get_script();
+	if (attached.is_valid()) {
+		return true;
+	}
+	for (int i = 0; i < p_node->get_child_count(); i++) {
+		Node *c = p_node->get_child(i);
+		if (c->get_owner() == p_root || _rig_has_edits(c, p_root)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void _rig_swap(EditorUndoRedoManager *p_ur, Node *p_root, Node *p_parent, Node *p_old, Node *p_new) {
+	int index = p_old ? p_old->get_index() : -1;
+	if (p_old) {
+		p_ur->add_do_method(p_parent, "remove_child", p_old);
+		p_ur->add_undo_reference(p_old);
+	}
+	p_ur->add_do_method(p_parent, "add_child", p_new, true);
+	p_ur->add_do_method(p_new, "set_owner", p_root);
+	if (p_old) {
+		p_ur->add_do_method(p_parent, "move_child", p_new, index);
+	}
+	p_ur->add_do_reference(p_new);
+	p_ur->add_undo_method(p_parent, "remove_child", p_new);
+	if (p_old) {
+		p_ur->add_undo_method(p_parent, "add_child", p_old, true);
+		p_ur->add_undo_method(p_parent, "move_child", p_old, index);
+		p_ur->add_undo_method(p_old, "set_owner", p_root);
+	}
+}
+
+static Dictionary _rig_apply(const Dictionary &p_args) {
+	Node *root = _root();
+	if (!root || root->get_scene_file_path() != String(p_args.get("scene", "")) || _revision(root) != String(p_args.get("revision", ""))) {
+		return fail("The scene changed. Inspect the actor again.");
+	}
+	if (_ei()->is_playing_scene() || EditorFileSystem::get_singleton()->is_scanning()) {
+		return fail("Stop play and wait for import to finish.");
+	}
+	Dictionary info = _rig_inspect(p_args);
+	if (!bool(info.get("editable", false)) || !Array(info["active_trees"]).is_empty()) {
+		return fail("Select the owning 3D actor. Preserve its existing active AnimationTree.");
+	}
+	String id = p_args.get("build", "");
+	if (id.length() != 32 || !id.is_valid_hex_number(false)) {
+		return fail("Invalid rig build ID.");
+	}
+	String folder = "res://clawku/rigs/" + id + "/";
+	Node *actor = _node(info["path"]);
+	bool player = String(info["script"]) == "res://addons/clawku/runtime/clawku_player.gd";
+	Node *prior = actor->get_node_or_null(NodePath("StudioRig"));
+	if (prior && (!prior->has_meta("studio_controller") || prior->get_child_count() || prior->get_owner() != root)) {
+		return fail("StudioRig is occupied by a custom node.");
+	}
+	Ref<Script> driver;
+	if (!player) {
+		driver = ResourceLoader::load(folder + "rig_actor.gd");
+		if (driver.is_null() || !driver->is_script_valid() || driver->is_tool()) {
+			return fail("The rig driver is unavailable. Finish importing the revision first.");
+		}
+	}
+	Node *parent = actor;
+	Node3D *old_model = nullptr;
+	Node3D *new_model = nullptr;
+	if (bool(p_args.get("install_model", false))) {
+		Array models = info["models"];
+		if (models.size() > 1 || (models.is_empty() && !Array(info["meshes"]).is_empty())) {
+			return fail("Choose an empty 3D actor or a parent with a single GLB visual.");
+		}
+		if (models.size() == 1) {
+			Dictionary model = models[0];
+			old_model = Object::cast_to<Node3D>(actor->get_node_or_null(NodePath(String(model["path"]))));
+			if (!old_model || old_model == actor || old_model->get_owner() != root || _rig_has_edits(old_model, root)) {
+				return fail("Select the parent of an unmodified imported GLB visual.");
+			}
+			parent = old_model->get_parent();
+		}
+		if (player && parent != actor->get_node_or_null(NodePath("Hero"))) {
+			return fail("Choose a player with one imported Hero visual.");
+		}
+		Ref<PackedScene> packed = ResourceLoader::load(folder + "model.glb");
+		Node *instance = packed.is_valid() ? packed->instantiate(PackedScene::GEN_EDIT_STATE_INSTANCE) : nullptr;
+		new_model = Object::cast_to<Node3D>(instance);
+		if (!new_model) {
+			if (instance) {
+				memdelete(instance);
+			}
+			return fail("The new GLB has not finished importing.");
+		}
+		if (old_model) {
+			new_model->set_name(old_model->get_name());
+			new_model->set_transform(old_model->get_transform());
+		}
+	} else if (Array(info["skeletons"]).size() != 1 || Array(info["clips"]).is_empty()) {
+		return fail("Reuse needs one skeleton and animations.");
+	}
+
+	Dictionary config = p_args.get("settings", Dictionary());
+	Dictionary binding = config.duplicate(true);
+	binding["build"] = id;
+	EditorUndoRedoManager *ur = EditorUndoRedoManager::get_singleton();
+	ur->create_action("Studio: bind 3D rig", UndoRedo::MERGE_DISABLE, root);
+	if (new_model) {
+		_rig_swap(ur, root, parent, old_model, new_model);
+	}
+	if (player) {
+		for (const char *key : { "rig_clips", "feet_follow_ground", "match_rig_speed" }) {
+			if (config.has(key)) {
+				ur->add_do_property(actor, key, config[key]);
+				ur->add_undo_property(actor, key, actor->get(key));
+			}
+		}
+	} else {
+		Node *controller = memnew(Node);
+		controller->set_name("StudioRig");
+		controller->set_script(driver);
+		controller->set_meta("studio_controller", true);
+		controller->set("settings", config);
+		_rig_swap(ur, root, actor, prior, controller);
+	}
+	ur->add_do_method(actor, "set_meta", "studio_rig", binding);
+	if (actor->has_meta("studio_rig")) {
+		ur->add_undo_method(actor, "set_meta", "studio_rig", info["binding"]);
+	} else {
+		ur->add_undo_method(actor, "remove_meta", "studio_rig");
+	}
+	ur->commit_action();
+	return _rig_inspect(p_args);
+}
+
+static Dictionary _studio_transform(const Dictionary &p_args) {
+	Node *root = _root();
+	if (!root || root->get_scene_file_path() != String(p_args.get("scene", "")) || _revision(root) != String(p_args.get("revision", ""))) {
+		return fail("The scene changed. Read editor_state and get_node again.");
+	}
+	if (_ei()->is_playing_scene() || EditorFileSystem::get_singleton()->is_scanning()) {
+		return fail("Wait for import to finish and stop play before editing.");
+	}
+	String path = p_args.get("path", "");
+	Node *n = _node(path);
+	if (!n || n == root || n->get_owner() != root || String(root->get_path_to(n)) != path || !(n->has_meta("clawku_created") || n->has_meta("clawku_key"))) {
+		return fail("Choose a Studio-created node in this scene. Other edits need the authoring approval flow.");
+	}
+	int dims = Object::cast_to<Node3D>(n) ? 3 : (Object::cast_to<Node2D>(n) ? 2 : 0);
+	Dictionary props = p_args.get("properties", Dictionary());
+	if (dims == 0 || props.is_empty()) {
+		return fail("Provide a transform for a Node2D or Node3D.");
+	}
+	for (const KeyValue<Variant, Variant> &kv : props) {
+		String key = kv.key;
+		if (key != "position" && key != "scale" && key != "rotation_degrees") {
+			return fail("Only position, scale and rotation_degrees can be changed.");
+		}
+		bool angle = key == "rotation_degrees" && dims == 2;
+		Array values;
+		if (angle) {
+			values.push_back(kv.value);
+		} else if (kv.value.get_type() == Variant::ARRAY) {
+			values = kv.value;
+		}
+		if (values.size() != (angle ? 1 : dims)) {
+			return fail("Use one angle for 2D rotation and one number per axis otherwise.");
+		}
+		for (const Variant &value : values) {
+			if ((value.get_type() != Variant::INT && value.get_type() != Variant::FLOAT) || !Math::is_finite(double(value)) || Math::abs(double(value)) > 1e7 || (key == "scale" && Math::is_zero_approx(double(value)))) {
+				return fail("Invalid transform value.");
+			}
+		}
+	}
+	Dictionary change;
+	change["path"] = path;
+	change["properties"] = props;
+	Dictionary result = _set_properties(change);
+	result["revision"] = _revision(root);
+	return result;
+}
+
 static Dictionary _remove_node(const Dictionary &p_args) {
 	Node *root = _root();
 	if (!root) {
@@ -523,6 +849,9 @@ static Dictionary _undo(const Dictionary &p_args) {
 // ------------------------------------------------------------------ play, look, log
 static Dictionary _play(const Dictionary &p_args) {
 	String scene = p_args.get("scene", "");
+	if (OS::get_singleton()->has_environment("CLAWKU_MCP_WORKSPACE") && (_ei()->is_playing_scene() || _has_unsaved_work())) {
+		return fail("Stop the current game and save the workspace before playing.");
+	}
 	if (_ei()->is_playing_scene()) {
 		_ei()->stop_playing_scene();
 	}
@@ -594,6 +923,7 @@ static Dictionary _set_main_scene(const Dictionary &p_args) {
 
 void clawku_mcp_register_editor_tools(ClawkuMCP *p_mcp) {
 	Dictionary none;
+	p_mcp->add_tool("workspace_close", "Close a clean, idle Studio workspace.", schema(none), false, true, _workspace_close);
 	p_mcp->add_tool("editor_state", "The project and editor: name, main scene, open scenes, the current scene and whether it is unsaved, whether the game is playing, error count, latest log number.", schema(none), true, false, _editor_state);
 
 	Dictionary lf;
@@ -657,11 +987,28 @@ void clawku_mcp_register_editor_tools(ClawkuMCP *p_mcp) {
 	an["properties"] = prop("object", "Properties to set: {\"position\": [0, 1, 0], \"text\": \"Hi\", \"mesh\": \"res://...\"}.");
 	p_mcp->add_tool("add_node", "Add a node (or instance a scene) to the open scene. Undoable.", schema(an), false, false, _add_node);
 
+	Dictionary rig;
+	rig["path"] = prop("string", "Actor relative to the scene root. Omit to inspect the selected actor.");
+	p_mcp->add_tool("studio_rig_inspect", "Inspect the selected character, skeletons, meshes, equipment and clips.", schema(rig.duplicate()), true, false, _rig_inspect);
+	rig["scene"] = prop("string", "Current scene.");
+	rig["revision"] = prop("string", "Inspected revision.");
+	rig["build"] = prop("string", "Prepared rig ID.");
+	rig["settings"] = prop("object", "Movement and equipment settings.");
+	rig["install_model"] = prop("boolean", "Install the generated visual.");
+	p_mcp->add_tool("studio_rig_apply", "Bind a Studio rig with one undoable scene edit.", schema(rig, Array{ "scene", "revision", "path", "build" }), false, false, _rig_apply);
+
 	Dictionary sp;
 	sp["path"] = prop("string", "Node path.");
 	sp["properties"] = prop("object", "Properties to set (vectors as arrays, colours as #hex, resources as res:// paths).");
 	sp["rename"] = prop("string", "A new name.");
 	p_mcp->add_tool("set_properties", "Change a node of the open scene. Undoable.", schema(sp, Array{ "path" }), false, false, _set_properties);
+
+	Dictionary transform;
+	transform["scene"] = prop("string", "Current scene path.");
+	transform["revision"] = prop("string", "Revision returned by get_node.");
+	transform["path"] = prop("string", "Studio-created node path relative to the scene root.");
+	transform["properties"] = prop("object", "Local position, rotation_degrees and/or scale.");
+	p_mcp->add_tool("studio_transform", "Edit a Studio node at the inspected revision. Undoable, leaves saving to the user.", schema(transform, Array{ "scene", "revision", "path", "properties" }), false, false, _studio_transform);
 
 	Dictionary rn;
 	rn["path"] = prop("string", "Node path.");

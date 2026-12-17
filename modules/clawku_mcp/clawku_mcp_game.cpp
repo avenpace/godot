@@ -71,6 +71,21 @@ static Dictionary _game_state(const Dictionary &p_args) {
 	return d;
 }
 
+static Dictionary _game_rig_status(const Dictionary &p_args) {
+	Node *actor = _find(p_args.get("path", ""));
+	Node *scene = _tree() ? _tree()->get_current_scene() : nullptr;
+	if (!actor || !scene || (actor != scene && !scene->is_ancestor_of(actor))) {
+		return fail("The running scene has no such actor.");
+	}
+	Dictionary info;
+	info["scene"] = scene->get_scene_file_path();
+	info["path"] = String(scene->get_path_to(actor));
+	info["binding"] = actor->get_meta("studio_rig", Dictionary());
+	info["live"] = actor->get_meta("_studio_live_rig", Dictionary());
+	info["frame"] = (int64_t)Engine::get_singleton()->get_physics_frames();
+	return info;
+}
+
 static Dictionary _game_tree(const Dictionary &p_args) {
 	Node *n = _find(p_args.get("path", ""));
 	if (!n) {
@@ -246,6 +261,7 @@ void clawku_mcp_register_game_tools(ClawkuMCP *p_mcp) {
 	tree["path"] = prop("string", "Node path (relative to the current scene, or absolute /root/...). Default: the current scene.");
 	tree["limit"] = prop("integer", "At most this many nodes (default 400).");
 	tree["depth"] = prop("integer", "How deep (default 12).");
+	p_mcp->add_tool("game_rig_status", "Check the live character revision and movement driver.", schema(tree.duplicate(), Array{ "path" }), true, false, _game_rig_status);
 	p_mcp->add_tool("game_tree", "The running game's node tree: each node's path, type, script, position or screen rect, visibility and text.", schema(tree), true, false, _game_tree);
 
 	Dictionary shot;
