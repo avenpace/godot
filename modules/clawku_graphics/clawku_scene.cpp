@@ -109,7 +109,7 @@ struct SceneBuild {
 	void materials(const Dictionary &p_mats) {
 		static const char *window_keys[] = { "room_depth", "energy", "dirt", "outside_view", "curtains", "sky_top", "sky_horizon", "glass_tint" };
 		static const char *surface_keys[] = { "base_color", "roughness", "metallic", "normal_strength", "tile_m", "damp_height", "damp", "streaks", "dirt",
-			"wear_tone", "wet", "emission", "emission_energy", "use_instance_glow" };
+			"wear_tone", "wet", "emission", "emission_energy", "use_instance_glow", "crease", "thin" };
 		for (const Variant *slot = p_mats.next(nullptr); slot; slot = p_mats.next(slot)) {
 			const Dictionary m = p_mats[*slot];
 			Ref<ShaderMaterial> sm;
@@ -293,7 +293,41 @@ struct SceneBuild {
 		const Vector3 size = vec(p_part["size"]);
 		const String kind = p_part.get("shape", "box");
 		Ref<ArrayMesh> m;
-		if (kind == "cyl") {
+		if (kind == "mesh") {
+			// Plain triangles from the plan (a folded sheet): three vertices each, faced along their normal.
+			const Array pv = p_part.get("vertices", Array());
+			const Array pn = p_part.get("normals", Array());
+			const Array pu = p_part.get("uv", Array());
+			const Array pu2 = p_part.get("uv2", Array());
+			PackedVector3Array vs, ns;
+			PackedVector2Array us, u2s;
+			const int n = pv.size() / 9;
+			for (int t = 0; t < n; t++) {
+				Vector3 v[3], nn[3];
+				Vector2 u[3], u2[3];
+				for (int k = 0; k < 3; k++) {
+					const int i = t * 3 + k;
+					v[k] = Vector3(pv[i * 3], pv[i * 3 + 1], pv[i * 3 + 2]);
+					nn[k] = Vector3(pn[i * 3], pn[i * 3 + 1], pn[i * 3 + 2]);
+					u[k] = Vector2(pu[i * 2], pu[i * 2 + 1]);
+					u2[k] = Vector2(pu2[i * 2], pu2[i * 2 + 1]);
+				}
+				const bool turn = (v[1] - v[0]).cross(v[2] - v[0]).dot(nn[0]) > 0.0; // front faces wind clockwise here
+				static const int same[3] = { 0, 1, 2 }, swapped[3] = { 0, 2, 1 };
+				const int *order = turn ? swapped : same;
+				for (int k = 0; k < 3; k++) {
+					vs.push_back(v[order[k]]);
+					ns.push_back(nn[order[k]]);
+					us.push_back(u[order[k]]);
+					u2s.push_back(u2[order[k]]);
+				}
+			}
+			m = graphics->mesh_from_buffers(vs, ns, us, PackedInt32Array(), u2s, PackedColorArray(), true);
+			if (m.is_null()) {
+				notes.push_back("A mesh part's buffers do not make a mesh; a small box stands in.");
+				m = graphics->box(Vector3(0.1, 0.1, 0.1), 0.0, 0);
+			}
+		} else if (kind == "cyl") {
 			m = graphics->cylinder(size, num(p_part, "bevel", 0.0), int(num(p_part, "sides", 12)));
 		} else if (kind == "pane") {
 			r_triangles = 2;
@@ -346,13 +380,39 @@ struct SceneBuild {
 			}
 			MultiMeshInstance3D *mi = memnew(MultiMeshInstance3D);
 			const int tier = int(num(part, "tier", 1));
+			// A plain stand-in beyond detail_end_m: the same instances without bevels and with half the sides. Small
+			// parts (tier 2) end before that distance matters. The switch is per part of an asset, not per instance.
+			const double detail_end = num(p_lod, "detail_end_m", 0.0);
+			const String kind = part.get("shape", "box");
+			const bool simpler = detail_end > 0.0 && tier < 2 && ((kind == "box" && num(part, "bevel", 0.0) > 0.0) || (kind == "cyl" && (num(part, "bevel", 0.0) > 0.0 || int(num(part, "sides", 12)) > 8)));
+			if (simpler) {
+				const Vector3 size = vec(part["size"]);
+				Ref<ArrayMesh> plain = kind == "cyl" ? graphics->cylinder(size, 0.0, MAX(6, int(num(part, "sides", 12)) / 2)) : graphics->box(size, 0.0, 0);
+				Ref<MultiMesh> far = mm->duplicate();
+				far->set_mesh(plain);
+				MultiMeshInstance3D *fi = memnew(MultiMeshInstance3D);
+				fi->set_name(vformat("%s_%s_%d_far", String(part["slot"]), kind, index));
+				fi->set_multimesh(far);
+				fi->set_material_override(material(part["slot"]));
+				fi->set_meta("clawku_part", *key);
+				fi->set_meta("clawku_slot", part["slot"]);
+				fi->set_meta("clawku_tier", tier);
+				fi->set_meta("clawku_lod", 1);
+				fi->set_visibility_range_begin(detail_end);
+				if (tier == 1) {
+					fi->set_visibility_range_end(num(p_lod, "medium_end_m", 150.0));
+				}
+				node->add_child(fi);
+				mi->set_visibility_range_end(detail_end);
+				count("lod_parts", 1);
+			}
 			mi->set_name(vformat("%s_%s_%d", String(part["slot"]), String(part["shape"]), index));
 			mi->set_multimesh(mm);
 			mi->set_material_override(material(part["slot"]));
 			mi->set_meta("clawku_part", *key);
 			mi->set_meta("clawku_slot", part["slot"]);
 			mi->set_meta("clawku_tier", tier);
-			if (tier == 1) {
+			if (tier == 1 && !simpler) {
 				mi->set_visibility_range_end(num(p_lod, "medium_end_m", 150.0));
 			} else if (tier == 2) {
 				mi->set_visibility_range_end(num(p_lod, "small_end_m", 60.0));
@@ -429,7 +489,7 @@ Dictionary ClawkuGraphics::build_scene(const Dictionary &p_scene) const {
 	SceneBuild b;
 	b.graphics = this;
 	b.method = RenderingServer::get_singleton()->get_current_rendering_method();
-	static const char *keys[] = { "assets", "parts", "instances", "triangles", "draw_calls", "solids", "lights", "native_parts" };
+	static const char *keys[] = { "assets", "parts", "instances", "triangles", "draw_calls", "solids", "lights", "native_parts", "lod_parts" };
 	for (const char *k : keys) {
 		b.counts[k] = 0;
 	}
