@@ -8,6 +8,9 @@
 #include "core/variant/dictionary.h"
 #include "scene/resources/mesh.h"
 
+class Node;
+class Viewport;
+
 // Native graphics construction for the Clawku agent (engine singleton "ClawkuGraphics", editor builds).
 // The agent gives numbers and gets engine resources back: meshes from raw buffers, measured parts with
 // bevelled edges and UVs in real metres, what a mesh's UVs actually measure, and the shader compiler's
@@ -33,4 +36,10 @@ public:
 	Dictionary mesh_stats(const Ref<Mesh> &p_mesh) const;
 	// Compile shader code with the engine's own shader compiler: {ok, mode, line, message, include, include_line, uniforms}.
 	Dictionary compile_shader(const String &p_code, const String &p_path) const;
+	// A whole scene from a description (assets as clawku-plan/1 files, materials per slot, a lighting rig, a ground):
+	// {root: Node3D (the caller owns it), counts, uv, notes, method}. See clawku_scene.cpp.
+	Dictionary build_scene(const Dictionary &p_scene) const;
+	// Turn a built scene into one diagnostic view (final, clay, wireframe, uv, normals, depth, albedo, roughness,
+	// lighting), optionally showing one material slot alone: {view, isolated, hidden, shown} or {error}.
+	Dictionary apply_view(Viewport *p_viewport, Node *p_root, const String &p_view, const String &p_isolate, real_t p_far_m) const;
 };

@@ -5,6 +5,7 @@
 #include "clawku_graphics.h"
 
 #include "core/object/class_db.h"
+#include "scene/main/viewport.h"
 #include "scene/resources/surface_tool.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/shader_language.h"
@@ -431,4 +432,6 @@ void ClawkuGraphics::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("pane", "size"), &ClawkuGraphics::pane);
 	ClassDB::bind_method(D_METHOD("mesh_stats", "mesh"), &ClawkuGraphics::mesh_stats);
 	ClassDB::bind_method(D_METHOD("compile_shader", "code", "path"), &ClawkuGraphics::compile_shader, DEFVAL(String()));
+	ClassDB::bind_method(D_METHOD("build_scene", "scene"), &ClawkuGraphics::build_scene);
+	ClassDB::bind_method(D_METHOD("apply_view", "viewport", "root", "view", "isolate", "far_m"), &ClawkuGraphics::apply_view, DEFVAL(String()), DEFVAL(120.0));
 }
