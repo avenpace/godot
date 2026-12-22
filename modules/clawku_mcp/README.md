@@ -22,7 +22,7 @@ Built into the Clawku Godot build (editor builds only; exported games never carr
 Editor tools: editor_state, list_files, read_file, write_file (GDScript checked by the editor's
 parser first), check_script, check_all_scripts, scan_files, open_scene, new_scene, save_scene,
 scene_tree, get_node, add_node, set_properties, studio_transform, workspace_close, remove_node, undo, set_main_scene, play,
-stop, editor_screenshot, editor_log.
+stop, editor_screenshot, editor_log, check_shader, build_mesh, mesh_stats (native graphics, modules/clawku_graphics).
 
 Game tools: game_state, game_tree, game_screenshot, game_input (actions, keys, clicks; delivered
 through the engine's event queue at the start of a frame, released after real frames), game_eval

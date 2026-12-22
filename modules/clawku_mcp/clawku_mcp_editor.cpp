@@ -9,6 +9,7 @@
 
 #include "clawku_mcp.h"
 
+#include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
@@ -224,6 +225,86 @@ static Dictionary _check_source(const String &p_path, const String &p_source) {
 	d["errors"] = errs;
 	d["warnings"] = warns;
 	return d;
+}
+
+// ---- native graphics (modules/clawku_graphics): raw mesh buffers in, engine resources and the compiler's verdict out
+static Object *_graphics() {
+	return Engine::get_singleton()->has_singleton("ClawkuGraphics") ? Engine::get_singleton()->get_singleton_object("ClawkuGraphics") : nullptr;
+}
+
+static Dictionary _check_shader(const Dictionary &p_args) {
+	Object *g = _graphics();
+	if (!g) {
+		return fail("This build has no native graphics module.");
+	}
+	String path = p_args.get("path", "");
+	String source = p_args.get("source", "");
+	if (!p_args.has("source")) {
+		if (path.is_empty() || !FileAccess::exists(path)) {
+			return fail("Give source, or the path of a saved shader.");
+		}
+		source = FileAccess::get_file_as_string(path);
+	}
+	return g->call("compile_shader", source, path);
+}
+
+static PackedVector3Array _vec3s(const Variant &p_flat) {
+	PackedVector3Array out;
+	const Array a = p_flat;
+	for (int i = 0; i + 2 < a.size(); i += 3) {
+		out.push_back(Vector3(a[i], a[i + 1], a[i + 2]));
+	}
+	return out;
+}
+
+static PackedVector2Array _vec2s(const Variant &p_flat) {
+	PackedVector2Array out;
+	const Array a = p_flat;
+	for (int i = 0; i + 1 < a.size(); i += 2) {
+		out.push_back(Vector2(a[i], a[i + 1]));
+	}
+	return out;
+}
+
+static Dictionary _build_mesh(const Dictionary &p_args) {
+	Object *g = _graphics();
+	if (!g) {
+		return fail("This build has no native graphics module.");
+	}
+	const String path = p_args.get("path", "");
+	if (!path.begins_with("res://") || !(path.ends_with(".res") || path.ends_with(".tres") || path.ends_with(".mesh"))) {
+		return fail("Give a res:// path ending in .mesh, .res or .tres to save the mesh to.");
+	}
+	PackedInt32Array indices;
+	const Array idx = p_args.get("indices", Array());
+	for (int i = 0; i < idx.size(); i++) {
+		indices.push_back(idx[i]);
+	}
+	Ref<Mesh> mesh = g->call("mesh_from_buffers", _vec3s(p_args.get("vertices", Array())), _vec3s(p_args.get("normals", Array())),
+			_vec2s(p_args.get("uvs", Array())), indices, _vec2s(p_args.get("uv2", Array())), PackedColorArray(), true);
+	if (mesh.is_null()) {
+		return fail("The buffers do not make a mesh: give x,y,z per vertex, one normal and one UV per vertex (or none), and indices in threes.");
+	}
+	DirAccess::make_dir_recursive_absolute(ProjectSettings::get_singleton()->globalize_path(path.get_base_dir()));
+	const Error err = ResourceSaver::save(mesh, path);
+	if (err != OK) {
+		return fail("Could not save " + path + ".");
+	}
+	Dictionary out = g->call("mesh_stats", mesh);
+	out["path"] = path;
+	return out;
+}
+
+static Dictionary _mesh_stats(const Dictionary &p_args) {
+	Object *g = _graphics();
+	const String path = p_args.get("path", "");
+	Ref<Mesh> mesh = ResourceLoader::load(path);
+	if (!g || mesh.is_null()) {
+		return fail("Give the res:// path of a mesh.");
+	}
+	Dictionary out = g->call("mesh_stats", mesh);
+	out["path"] = path;
+	return out;
 }
 
 static Dictionary _check_script(const Dictionary &p_args) {
@@ -950,6 +1031,24 @@ void clawku_mcp_register_editor_tools(ClawkuMCP *p_mcp) {
 	Dictionary ca;
 	ca["dir"] = prop("string", "Folder (default res://). Add-ons are skipped.");
 	p_mcp->add_tool("check_all_scripts", "Check every GDScript in the project; lists only the failing ones.", schema(ca), true, false, _check_all_scripts);
+
+	Dictionary gsh;
+	gsh["path"] = prop("string", "res:// shader path (also resolves its #include lines).");
+	gsh["source"] = prop("string", "Check this shader text instead of the saved file.");
+	p_mcp->add_tool("check_shader", "Compile a shader with the engine's own shader compiler: ok, the line and message of the first error (and the include it is in), and its uniforms.", schema(gsh), true, false, _check_shader);
+
+	Dictionary gm;
+	gm["path"] = prop("string", "res:// path to save the mesh to (.mesh, .res or .tres).");
+	gm["vertices"] = prop("array", "x,y,z per vertex, in metres, as one flat list.");
+	gm["normals"] = prop("array", "x,y,z per vertex (leave out: smooth normals are worked out).");
+	gm["uvs"] = prop("array", "u,v per vertex (needed for tangents and textures).");
+	gm["uv2"] = prop("array", "A second u,v per vertex.");
+	gm["indices"] = prop("array", "Three vertex numbers per triangle; front faces wind clockwise. Leave out: every three vertices are a triangle.");
+	p_mcp->add_tool("build_mesh", "Make a mesh resource from raw vertex, normal, UV and index buffers, and report what it measures (triangles, bounds, UV scale, tangents).", schema(gm, Array{ "path", "vertices" }), false, false, _build_mesh);
+
+	Dictionary gs;
+	gs["path"] = prop("string", "res:// path of a mesh resource.");
+	p_mcp->add_tool("mesh_stats", "What a mesh measures: vertices, triangles, bounds, tangents, and UV area over real area per triangle (a wide range means stretching).", schema(gs, Array{ "path" }), true, false, _mesh_stats);
 
 	p_mcp->add_tool("scan_files", "Make the editor notice files changed on disk by something else.", schema(none), false, false, _scan);
 
