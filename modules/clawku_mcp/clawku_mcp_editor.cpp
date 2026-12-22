@@ -14,6 +14,7 @@
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/io/image.h"
+#include "core/io/json.h"
 #include "core/io/resource.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
@@ -304,6 +305,78 @@ static Dictionary _mesh_stats(const Dictionary &p_args) {
 	}
 	Dictionary out = g->call("mesh_stats", mesh);
 	out["path"] = path;
+	return out;
+}
+
+static Dictionary _build_scene(const Dictionary &p_args) {
+	Object *g = _graphics();
+	if (!g || !g->has_method("build_scene")) {
+		return fail("This build has no native scene assembly.");
+	}
+	const String desc = p_args.get("description", "");
+	const String save_to = p_args.get("save_to", "");
+	if (!save_to.begins_with("res://") || !(save_to.ends_with(".scn") || save_to.ends_with(".tscn"))) {
+		return fail("Give save_to as a res:// path ending in .scn or .tscn.");
+	}
+	if (desc.is_empty() || !FileAccess::exists(desc)) {
+		return fail("Give description: the path of a scene description (JSON: assets as clawku-plan/1 files, materials, lighting, ground).");
+	}
+	const Variant parsed = JSON::parse_string(FileAccess::get_file_as_string(desc));
+	if (parsed.get_type() != Variant::DICTIONARY) {
+		return fail(desc + " is not a JSON object.");
+	}
+	Dictionary built = g->call("build_scene", parsed);
+	Node *root = Object::cast_to<Node>(built.get("root", Variant()).operator Object *());
+	if (!root) {
+		return fail("The description built nothing.");
+	}
+	Ref<PackedScene> packed;
+	packed.instantiate();
+	Error err = packed->pack(root);
+	memdelete(root);
+	built.erase("root");
+	if (err == OK) {
+		DirAccess::make_dir_recursive_absolute(ProjectSettings::get_singleton()->globalize_path(save_to.get_base_dir()));
+		err = ResourceSaver::save(packed, save_to);
+	}
+	if (err != OK) {
+		return fail("Could not save " + save_to + ".");
+	}
+	if (bool(p_args.get("open", true))) {
+		_ei()->open_scene_from_path(save_to);
+	}
+	built["scene"] = save_to;
+	return built;
+}
+
+static Dictionary _scene_view(const Dictionary &p_args) {
+	Object *g = _graphics();
+	Node *root = _ei()->get_edited_scene_root();
+	Viewport *vp = _ei()->get_editor_viewport_3d(0);
+	if (!g || !g->has_method("apply_view")) {
+		return fail("This build has no native diagnostic views.");
+	}
+	if (!root || !vp) {
+		return fail("No scene is open: call open_scene or build_scene first.");
+	}
+	const String view = p_args.get("view", "final");
+	const String path = root->get_scene_file_path();
+	if (view == "final" && String(p_args.get("isolate", "")).is_empty()) {
+		// Back to the scene as saved: the views change materials in the open copy, never on disk.
+		vp->set_debug_draw(Viewport::DEBUG_DRAW_DISABLED);
+		if (!path.is_empty()) {
+			_ei()->reload_scene_from_path(path);
+		}
+		Dictionary d;
+		d["view"] = "final";
+		d["reloaded"] = path;
+		return d;
+	}
+	Dictionary out = g->call("apply_view", vp, root, view, String(p_args.get("isolate", "")), double(p_args.get("far_m", 120.0)));
+	if (out.has("error")) {
+		return fail(out["error"]);
+	}
+	out["note"] = "The open copy now shows this view; do not save it. Ask for view 'final' to get the scene back, and editor_screenshot to see it.";
 	return out;
 }
 
@@ -1049,6 +1122,18 @@ void clawku_mcp_register_editor_tools(ClawkuMCP *p_mcp) {
 	Dictionary gs;
 	gs["path"] = prop("string", "res:// path of a mesh resource.");
 	p_mcp->add_tool("mesh_stats", "What a mesh measures: vertices, triangles, bounds, tangents, and UV area over real area per triangle (a wide range means stretching).", schema(gs, Array{ "path" }), true, false, _mesh_stats);
+
+	Dictionary gb;
+	gb["description"] = prop("string", "Path of a scene description (JSON): assets as clawku-plan/1 files with their place, materials per slot, a lighting rig, a ground.");
+	gb["save_to"] = prop("string", "res:// path to save the built scene to (.scn or .tscn).");
+	gb["open"] = prop("boolean", "Open the built scene in the editor (default true).");
+	p_mcp->add_tool("build_scene", "Assemble a whole scene natively from a description: one mesh per plan part drawn by instancing, collision, lamps, materials and the lighting rig. Reports parts, instances, triangles, draw calls, UV scale and what could not be done.", schema(gb, Array{ "description", "save_to" }), false, false, _build_scene);
+
+	Dictionary gv;
+	gv["view"] = prop("string", "final, clay, wireframe, uv, normals, depth, albedo, roughness or lighting.");
+	gv["isolate"] = prop("string", "Show only the parts of this material slot.");
+	gv["far_m"] = prop("number", "Distance that reads as black in the depth view (default 120).");
+	p_mcp->add_tool("scene_view", "Show the open scene in one diagnostic view in the editor's 3D view (then use editor_screenshot). 'final' returns the scene as saved.", schema(gv, Array{ "view" }), false, false, _scene_view);
 
 	p_mcp->add_tool("scan_files", "Make the editor notice files changed on disk by something else.", schema(none), false, false, _scan);
 
