@@ -5,4 +5,9 @@ Import("env")
 Import("env_modules")
 
 env_clawku_graphics = env_modules.Clone()
-env_clawku_graphics.add_source_files(env.modules_sources, "*.cpp")
+# clawku_solid.cpp uses the solid geometry library the CSG module builds (thirdparty/manifold).
+env_clawku_graphics.Prepend(CPPPATH=["#thirdparty/manifold/include"])
+if env.editor_build:
+    env_clawku_graphics.add_source_files(env.modules_sources, "*.cpp")
+else:
+    env_clawku_graphics.add_source_files(env.modules_sources, ["register_types.cpp", "clawku_screen_pass.cpp", "clawku_world_nodes.cpp"])

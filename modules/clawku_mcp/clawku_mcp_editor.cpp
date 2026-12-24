@@ -249,6 +249,53 @@ static Dictionary _check_shader(const Dictionary &p_args) {
 	return g->call("compile_shader", source, path);
 }
 
+static Dictionary _build_solid(const Dictionary &p_args) {
+	Object *g = _graphics();
+	if (!g) {
+		return fail("This build has no native graphics module.");
+	}
+	const String path = p_args.get("path", "");
+	if (!path.begins_with("res://")) {
+		return fail("path must be a res:// path.");
+	}
+	Variant tree = p_args.get("tree", Variant());
+	if (tree.get_type() == Variant::STRING) {
+		tree = JSON::parse_string(tree);
+	}
+	if (tree.get_type() != Variant::DICTIONARY) {
+		return fail("tree must be a solid node (an object).");
+	}
+	Dictionary made = g->call("solid", tree);
+	if (made.has("error")) {
+		return fail(made["error"]);
+	}
+	const Ref<Resource> mesh = made["mesh"];
+	const Error err = ResourceSaver::save(mesh, path);
+	if (err != OK) {
+		return fail(vformat("Could not save %s (error %d).", path, err));
+	}
+	made.erase("mesh");
+	made["path"] = path;
+	made["ok"] = true;
+	return made;
+}
+
+static Dictionary _check_screen_pass(const Dictionary &p_args) {
+	Object *g = _graphics();
+	if (!g) {
+		return fail("This build has no native graphics module.");
+	}
+	String source = p_args.get("source", "");
+	if (!p_args.has("source")) {
+		const String path = p_args.get("path", "");
+		if (path.is_empty() || !FileAccess::exists(path)) {
+			return fail("Give source, or the path of a saved pass (GLSL text).");
+		}
+		source = FileAccess::get_file_as_string(path);
+	}
+	return g->call("check_screen_pass", source);
+}
+
 static PackedVector3Array _vec3s(const Variant &p_flat) {
 	PackedVector3Array out;
 	const Array a = p_flat;
@@ -1110,6 +1157,16 @@ void clawku_mcp_register_editor_tools(ClawkuMCP *p_mcp) {
 	gsh["source"] = prop("string", "Check this shader text instead of the saved file.");
 	p_mcp->add_tool("check_shader", "Compile a shader with the engine's own shader compiler: ok, the line and message of the first error (and the include it is in), and its uniforms.", schema(gsh), true, false, _check_shader);
 
+	Dictionary gso;
+	gso["path"] = prop("string", "res:// path to save the mesh to (.mesh, .res or .tres).");
+	gso["tree"] = prop("object", "A solid node, in metres with +Y up: {box: [x,y,z], at, yaw} | {cyl: [diameter, length], sides, axis: x|y|z, at} | {prism: [[x,y],...], depth, at, yaw} (an outline in the XY plane pushed along Z) | {op: union|difference|intersection, of: [nodes]} (difference: the first minus the rest).");
+	p_mcp->add_tool("build_solid", "Cut and join simple solids into one mesh with the engine's own solid geometry (boolean and extrude), save it, and report its triangles, volume, surface area and bounds.", schema(gso, Array{ "path", "tree" }), false, false, _build_solid);
+
+	Dictionary gp;
+	gp["path"] = prop("string", "res:// path of a saved pass (GLSL text).");
+	gp["source"] = prop("string", "Check this text instead of a saved file.");
+	p_mcp->add_tool("check_screen_pass", "Compile a full-screen pass with the renderer's own compiler. The code defines vec4 screen_pass(vec2 uv) and may call scene_color(uv), scene_depth_m(uv), view_position(uv) and read pixel, time, p0..p3. Answers ok, or the line (in your code) and message of the first error. Put passes in a scene description's screen_passes list for build_scene.", schema(gp), true, false, _check_screen_pass);
+
 	Dictionary gm;
 	gm["path"] = prop("string", "res:// path to save the mesh to (.mesh, .res or .tres).");
 	gm["vertices"] = prop("array", "x,y,z per vertex, in metres, as one flat list.");
@@ -1124,10 +1181,10 @@ void clawku_mcp_register_editor_tools(ClawkuMCP *p_mcp) {
 	p_mcp->add_tool("mesh_stats", "What a mesh measures: vertices, triangles, bounds, tangents, and UV area over real area per triangle (a wide range means stretching).", schema(gs, Array{ "path" }), true, false, _mesh_stats);
 
 	Dictionary gb;
-	gb["description"] = prop("string", "Path of a scene description (JSON): assets as clawku-plan/1 files with their place, materials per slot, a lighting rig, a ground.");
+	gb["description"] = prop("string", "Path of a scene description (JSON): assets as clawku-plan/1 files with their place, materials per slot, a lighting rig, a ground. A slot may carry its own shader ({shader: custom, code: a whole spatial shader, params: {uniform: number or [r,g,b]}}); screen_passes is a list of full-screen passes ({name, glsl, params}, see check_screen_pass); a plan part of shape solid carries a tree for build_solid.");
 	gb["save_to"] = prop("string", "res:// path to save the built scene to (.scn or .tscn).");
 	gb["open"] = prop("boolean", "Open the built scene in the editor (default true).");
-	p_mcp->add_tool("build_scene", "Assemble a whole scene natively from a description: one mesh per plan part drawn by instancing, collision, lamps, materials and the lighting rig. Reports parts, instances, triangles, draw calls, UV scale and what could not be done.", schema(gb, Array{ "description", "save_to" }), false, false, _build_scene);
+	p_mcp->add_tool("build_scene", "Assemble a whole scene natively from a description: one mesh per plan part drawn by instancing, collision, lamps, materials and the lighting rig. A \"world\" section adds terrain (Terrain3D, from a file of 32-bit float heights), voxel ground that can be dug at play time (Voxel Tools), physics bodies (Jolt Physics), and a navigation mesh with walkers (Recast). Reports parts, instances, triangles, draw calls, UV scale, what each world section measured and what could not be done.", schema(gb, Array{ "description", "save_to" }), false, false, _build_scene);
 
 	Dictionary gv;
 	gv["view"] = prop("string", "final, clay, wireframe, uv, normals, depth, albedo, roughness or lighting.");

@@ -1,0 +1,10 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+Import("env_modules")
+
+env_terrain = env_modules.Clone()
+env_terrain.Append(CPPDEFINES=["GODOT_MODULE"])
+env_terrain.Prepend(CPPPATH=["src/"])
+env_terrain.add_source_files(env.modules_sources, "src/*.cpp")

@@ -11,6 +11,8 @@
 // +Y up, front +Z: the engine's own, so nothing is converted.
 
 #include "clawku_graphics.h"
+#include "clawku_screen_pass.h"
+#include "clawku_world.h"
 
 #include "core/io/file_access.h"
 #include "core/io/json.h"
@@ -23,6 +25,7 @@
 #include "scene/3d/world_environment.h"
 #include "scene/main/viewport.h"
 #include "scene/resources/3d/box_shape_3d.h"
+#include "scene/resources/compositor.h"
 #include "scene/resources/3d/primitive_meshes.h"
 #include "scene/resources/3d/sky_material.h"
 #include "scene/resources/environment.h"
@@ -93,6 +96,7 @@ struct SceneBuild {
 	double uv_max = 0.0;
 	int64_t uv_degenerate = 0;
 	int64_t uv_triangles = 0;
+	double solid_volume = 0.0;
 	HashMap<String, Ref<ShaderMaterial>> mats;
 
 	void count(const char *p_key, int64_t p_add) {
@@ -120,6 +124,29 @@ struct SceneBuild {
 					if (m.has(k)) {
 						sm->set_shader_parameter(k, shader_value(m[k]));
 					}
+				}
+			} else if (String(m.get("shader", "surface")) == "custom") {
+				// A shader the agent wrote for this slot (vertex and pixel stage). One that does not compile is
+				// said and the plain surface stands in, so the scene still builds.
+				const String code = m.get("code", "");
+				const Dictionary verdict = graphics->compile_shader(code, String());
+				if (bool(verdict.get("ok", false))) {
+					Ref<Shader> sh;
+					sh.instantiate();
+					sh->set_code(code);
+					sm->set_shader(sh);
+					const Dictionary params = sub(m, "params");
+					for (const Variant *k = params.next(nullptr); k; k = params.next(k)) {
+						sm->set_shader_parameter(String(*k), shader_value(params[*k]));
+					}
+					const Dictionary textures = sub(m, "textures");
+					for (const Variant *k = textures.next(nullptr); k; k = textures.next(k)) {
+						sm->set_shader_parameter(String(*k), texture(textures[*k]));
+					}
+					count("custom_shaders", 1);
+				} else {
+					notes.push_back(vformat("Slot '%s': its custom shader does not compile (line %d: %s); the plain surface stands in.", String(*slot), int(verdict.get("line", 0)), String(verdict.get("message", ""))));
+					sm->set_shader(ResourceLoader::load(SURFACE));
 				}
 			} else if (String(m.get("shader", "surface")) == "sheet") {
 				static const char *sheet_keys[] = { "cols", "rows", "energy", "roughness" };
@@ -164,9 +191,59 @@ struct SceneBuild {
 		l->set_color(col(p_d.get("color", Variant()), Color(1, 1, 1)));
 		l->set_param(Light3D::PARAM_ENERGY, num(p_d, "energy", 1.0));
 		l->set_shadow(p_shadows && bool(p_d.get("shadows", true)));
+		if (!p_shadows) {
+			// A fill or rim light is not a second sun: the sky must not draw a disc for it (it showed as a dull smudge).
+			l->set_sky_mode(DirectionalLight3D::SKY_MODE_LIGHT_ONLY);
+		}
 		l->set_param(Light3D::PARAM_SIZE, num(p_d, "softness_deg", 1.0));
 		l->set_param(Light3D::PARAM_SHADOW_MAX_DISTANCE, num(p_d, "shadow_distance_m", 160.0));
 		p_root->add_child(l);
+	}
+
+	// Full-screen passes written by the agent (GLSL), in order. A pass that does not compile is left out and said.
+	void screen_passes(Node3D *p_root, const Array &p_passes) {
+		WorldEnvironment *we = Object::cast_to<WorldEnvironment>(p_root->get_node_or_null(NodePath("Environment")));
+		if (!we || p_passes.is_empty()) {
+			return;
+		}
+		if (method != "forward_plus") {
+			notes.push_back(vformat("%d screen pass(es) left out: they need the Forward+ renderer.", p_passes.size()));
+			return;
+		}
+		TypedArray<CompositorEffect> effects;
+		for (int i = 0; i < p_passes.size(); i++) {
+			const Dictionary d = p_passes[i];
+			const String name = d.get("name", vformat("pass_%d", i));
+			const String code = d.get("glsl", "");
+			const Dictionary verdict = ClawkuScreenPass::check(code);
+			if (!bool(verdict.get("ok", false))) {
+				notes.push_back(vformat("Screen pass '%s' left out: line %d: %s", name, int(verdict.get("line", 0)), String(verdict.get("message", ""))));
+				continue;
+			}
+			Ref<ClawkuScreenPass> pass;
+			pass.instantiate();
+			pass->set_name(name);
+			pass->set_code(code);
+			const Array values = d.get("params", Array());
+			for (int k = 0; k < 4 && k < values.size(); k++) {
+				const Array v = values[k];
+				if (v.size() == 4) {
+					pass->set_param(k, Vector4(v[0], v[1], v[2], v[3]));
+				}
+			}
+			if (d.has("time")) {
+				pass->set_fixed_time(d["time"]);
+			}
+			effects.push_back(pass);
+			count("screen_passes", 1);
+		}
+		if (effects.is_empty()) {
+			return;
+		}
+		Ref<Compositor> compositor;
+		compositor.instantiate();
+		compositor->set_compositor_effects(effects);
+		we->set_compositor(compositor);
 	}
 
 	void lighting(Node3D *p_root, const Dictionary &p_l) {
@@ -293,7 +370,18 @@ struct SceneBuild {
 		const Vector3 size = vec(p_part["size"]);
 		const String kind = p_part.get("shape", "box");
 		Ref<ArrayMesh> m;
-		if (kind == "mesh") {
+		if (kind == "solid") {
+			// A shape cut and joined from simple solids, worked out here by the engine (clawku_solid.cpp).
+			const Dictionary made = graphics->solid(p_part.get("tree", Dictionary()));
+			m = made.get("mesh", Ref<ArrayMesh>());
+			if (m.is_null()) {
+				notes.push_back(vformat("A solid part could not be made (%s); a small box stands in.", String(made.get("error", "no mesh"))));
+				m = graphics->box(Vector3(0.1, 0.1, 0.1), 0.0, 0);
+			} else {
+				count("solid_parts", 1);
+				solid_volume += double(made.get("volume_m3", 0.0));
+			}
+		} else if (kind == "mesh") {
 			// Plain triangles from the plan (a folded sheet): three vertices each, faced along their normal.
 			const Array pv = p_part.get("vertices", Array());
 			const Array pn = p_part.get("normals", Array());
@@ -489,7 +577,7 @@ Dictionary ClawkuGraphics::build_scene(const Dictionary &p_scene) const {
 	SceneBuild b;
 	b.graphics = this;
 	b.method = RenderingServer::get_singleton()->get_current_rendering_method();
-	static const char *keys[] = { "assets", "parts", "instances", "triangles", "draw_calls", "solids", "lights", "native_parts", "lod_parts" };
+	static const char *keys[] = { "assets", "parts", "instances", "triangles", "draw_calls", "solids", "lights", "native_parts", "lod_parts", "screen_passes", "solid_parts", "custom_shaders" };
 	for (const char *k : keys) {
 		b.counts[k] = 0;
 	}
@@ -497,6 +585,9 @@ Dictionary ClawkuGraphics::build_scene(const Dictionary &p_scene) const {
 	root->set_name(String(p_scene.get("name", "Procgen")));
 	b.materials(sub(p_scene, "materials"));
 	b.lighting(root, sub(p_scene, "lighting"));
+	if (p_scene.has("screen_passes") && p_scene["screen_passes"].get_type() == Variant::ARRAY) {
+		b.screen_passes(root, p_scene["screen_passes"]);
+	}
 	if (p_scene.has("ground") && p_scene["ground"].get_type() == Variant::DICTIONARY) {
 		b.ground(root, p_scene["ground"]);
 	}
@@ -520,6 +611,14 @@ Dictionary ClawkuGraphics::build_scene(const Dictionary &p_scene) const {
 		b.count("assets", 1);
 	}
 	own(root, root);
+	Dictionary world;
+	if (p_scene.has("world") && p_scene["world"].get_type() == Variant::DICTIONARY) {
+		Dictionary slot_materials;
+		for (const KeyValue<String, Ref<ShaderMaterial>> &kv : b.mats) {
+			slot_materials[kv.key] = kv.value;
+		}
+		world = clawku_build_world(root, root->get_name(), p_scene["world"], slot_materials, sub(p_scene, "materials"), b.notes);
+	}
 	Dictionary uv;
 	uv["scale_min"] = b.uv_max > 0.0 ? b.uv_min : 0.0;
 	uv["scale_max"] = b.uv_max;
@@ -529,7 +628,9 @@ Dictionary ClawkuGraphics::build_scene(const Dictionary &p_scene) const {
 	out["root"] = root;
 	out["counts"] = b.counts;
 	out["uv"] = uv;
+	out["solid_volume_m3"] = b.solid_volume;
 	out["notes"] = b.notes;
+	out["world"] = world;
 	out["method"] = b.method;
 	return out;
 }
@@ -593,6 +694,16 @@ Dictionary ClawkuGraphics::apply_view(Viewport *p_viewport, Node *p_root, const 
 				s->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
 				s->set_albedo(Color(0.05, 0.05, 0.05));
 				g->set_material_override(s);
+			}
+		}
+	}
+	if (p_view != "final") {
+		// A diagnostic view shows the scene itself, without the agent's screen passes.
+		const TypedArray<Node> worlds = p_root->find_children("*", "WorldEnvironment", true, false);
+		for (int i = 0; i < worlds.size(); i++) {
+			WorldEnvironment *we = Object::cast_to<WorldEnvironment>(worlds[i]);
+			if (we) {
+				we->set_compositor(Ref<Compositor>());
 			}
 		}
 	}

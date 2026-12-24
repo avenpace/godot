@@ -36,6 +36,11 @@ public:
 	Dictionary mesh_stats(const Ref<Mesh> &p_mesh) const;
 	// Compile shader code with the engine's own shader compiler: {ok, mode, line, message, include, include_line, uniforms}.
 	Dictionary compile_shader(const String &p_code, const String &p_path) const;
+	// A closed shape cut and joined from simple solids by the engine's own solid geometry (see clawku_solid.cpp):
+	// {mesh, triangles, volume_m3, area_m2, bounds_min, bounds_max} or {error}.
+	Dictionary solid(const Dictionary &p_tree) const;
+	// Compile a full-screen pass (see ClawkuScreenPass): {ok, line, message}; the line is counted in the given code.
+	Dictionary check_screen_pass(const String &p_code) const;
 	// A whole scene from a description (assets as clawku-plan/1 files, materials per slot, a lighting rig, a ground):
 	// {root: Node3D (the caller owns it), counts, uv, notes, method}. See clawku_scene.cpp.
 	Dictionary build_scene(const Dictionary &p_scene) const;

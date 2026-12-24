@@ -1,0 +1,24 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+Import("env_modules")
+
+env_effekseer = env_modules.Clone()
+env_effekseer.Prepend(CPPPATH=["src/", "thirdparty/Effekseer", "thirdparty/EffekseerRendererCommon"])
+env_effekseer.Append(CPPDEFINES=["GODOT_MODULE"])
+env_effekseer.disable_warnings()
+
+sources = []
+sources += Glob("thirdparty/Effekseer/Effekseer/*.cpp")
+sources += Glob("thirdparty/Effekseer/Effekseer/*/*.cpp")
+sources += Glob("thirdparty/Effekseer/Effekseer/*/*/*.cpp")
+sources += Glob("thirdparty/EffekseerRendererCommon/EffekseerRendererCommon/*.cpp")
+sources += Glob("src/*.cpp")
+sources += Glob("src/LoaderGodot/*.cpp")
+sources += Glob("src/RendererGodot/*.cpp")
+sources += Glob("src/RendererGodot/Shaders/*.cpp")
+sources += Glob("src/SoundGodot/*.cpp")
+sources += Glob("src/Utils/*.cpp")
+env_effekseer.add_source_files(env.modules_sources, sources)
+env_effekseer.add_source_files(env.modules_sources, "register_types.cpp")

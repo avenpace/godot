@@ -3,6 +3,7 @@
 /**************************************************************************/
 
 #include "clawku_graphics.h"
+#include "clawku_screen_pass.h"
 
 #include "core/object/class_db.h"
 #include "scene/main/viewport.h"
@@ -425,7 +426,13 @@ Dictionary ClawkuGraphics::compile_shader(const String &p_code, const String &p_
 	return out;
 }
 
+Dictionary ClawkuGraphics::check_screen_pass(const String &p_code) const {
+	return ClawkuScreenPass::check(p_code);
+}
+
 void ClawkuGraphics::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("check_screen_pass", "code"), &ClawkuGraphics::check_screen_pass);
+	ClassDB::bind_method(D_METHOD("solid", "tree"), &ClawkuGraphics::solid);
 	ClassDB::bind_method(D_METHOD("mesh_from_buffers", "vertices", "normals", "uvs", "indices", "uv2", "colors", "tangents"), &ClawkuGraphics::mesh_from_buffers, DEFVAL(PackedVector3Array()), DEFVAL(PackedVector2Array()), DEFVAL(PackedInt32Array()), DEFVAL(PackedVector2Array()), DEFVAL(PackedColorArray()), DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("box", "size", "bevel", "segments"), &ClawkuGraphics::box, DEFVAL(0.0), DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("cylinder", "size", "bevel", "sides"), &ClawkuGraphics::cylinder, DEFVAL(0.0), DEFVAL(12));
