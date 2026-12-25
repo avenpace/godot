@@ -39,6 +39,7 @@
 #include "scene/resources/3d/sphere_shape_3d.h"
 #include "scene/resources/navigation_mesh.h"
 #include "scene/resources/physics_material.h"
+#include "scene/resources/shader.h"
 #include "scene/resources/texture.h"
 #include "servers/navigation_3d/navigation_server_3d.h"
 
@@ -104,6 +105,66 @@ struct WorldBuild {
 		return Image::create_from_data(n, n, false, Image::FORMAT_RF, bytes);
 	}
 
+	// Terrain3D's own shader with a slot's surface code added: `globals` (uniforms and functions) before its pixel
+	// stage, `fragment` as the last statements of that stage, where `v_vertex` is the place in the world (metres) and
+	// `w_normal` the ground's normal there. Returns what was done; a shader that does not compile is said and
+	// Terrain3D's own surface stays.
+	String own_terrain_surface(Object *p_material, const Dictionary &p_spec, const String &p_slot) {
+		if (!p_material) {
+			note("terrain: Terrain3D gave no material; the slot's own surface is left out");
+			return "none";
+		}
+		p_material->set("shader_override_enabled", true);
+		Ref<Shader> shader = p_material->get("shader_override");
+		if (shader.is_null()) {
+			note("terrain: Terrain3D gave no shader to add to; the slot's own surface is left out");
+			return "none";
+		}
+		const String base = shader->get_code();
+		const int stage = base.find("void fragment()");
+		const int end = base.rfind("}");
+		if (stage < 0 || end < stage) {
+			p_material->set("shader_override_enabled", false);
+			note("terrain: Terrain3D's shader has no pixel stage to add to; the slot's own surface is left out");
+			return "none";
+		}
+		const String code = base.substr(0, stage) + String(p_spec.get("globals", "")) + "\n" + base.substr(stage, end - stage) +
+				"\n\t{\n" + String(p_spec.get("fragment", "")) + "\n\t}\n}\n";
+		Ref<Shader> probe;
+		probe.instantiate();
+		probe->set_code(code);
+		List<PropertyInfo> uniforms;
+		probe->get_shader_uniform_list(&uniforms);
+		const bool compiled = !uniforms.is_empty(); // a shader that fails to compile has none
+		if (!compiled) {
+			p_material->set("shader_override_enabled", false);
+			note(vformat("terrain: the surface code of slot '%s' does not compile inside Terrain3D's shader; its own surface stays", p_slot));
+			return "none";
+		}
+		shader->set_code(code);
+		p_material->set("show_checkered", false); // Terrain3D's "no textures yet" view would be drawn over the slot's surface
+		const Dictionary params = dict(p_spec, "params");
+		for (const Variant *k = params.next(nullptr); k; k = params.next(k)) {
+			Variant v = params[*k];
+			if (v.get_type() == Variant::ARRAY && Array(v).size() == 3) {
+				const Array a = v;
+				v = Color(a[0], a[1], a[2]);
+			}
+			p_material->call("set_shader_param", StringName(String(*k)), v);
+		}
+		const Dictionary textures = dict(p_spec, "textures");
+		for (const Variant *k = textures.next(nullptr); k; k = textures.next(k)) {
+			const String path = textures[*k];
+			Ref<Texture2D> tex = ResourceLoader::exists(path) ? ResourceLoader::load(path) : Ref<Resource>();
+			if (tex.is_valid()) {
+				p_material->call("set_shader_param", StringName(String(*k)), tex);
+			} else {
+				note(vformat("terrain: texture '%s' of slot '%s' is not in the project (%s)", String(*k), p_slot, path));
+			}
+		}
+		return String(p_spec.get("name", p_slot));
+	}
+
 	Dictionary make_terrain(const Dictionary &p_t) {
 		Dictionary out;
 		const Dictionary rec = dict(p_t, "heights");
@@ -131,6 +192,11 @@ struct WorldBuild {
 		}
 		t->set_name("Terrain");
 		t->set("vertex_spacing", spacing);
+		// Terrain3D draws rings of ever coarser ground round the camera, sized for an ordinary lens; a scene looked at
+		// from far off through a long lens asks for wider rings ("mesh_size", 8-256 points a ring) so distant ground keeps its shape.
+		if (p_t.has("mesh_size")) {
+			t->set("mesh_size", int(p_t["mesh_size"]));
+		}
 		adopt(root, t);
 		t->set("collision_mode", 3); // Terrain3DCollision::FULL_GAME: the whole terrain is solid when the game starts (set once Terrain3D has started)
 		// Outside the editor Terrain3D drops its source textures once they are packed, expecting to reload them from an
@@ -156,8 +222,16 @@ struct WorldBuild {
 		images.push_back(Variant());
 		data->call("import_images", images, Vector3(at.x - size * 0.5, 0.0, at.z - size * 0.5), at.y, 1.0);
 		data->call("save_directory", dir);
-		// One ground texture from the slot's own maps. Terrain3D mixes more by painted control maps; none are painted here.
 		const String slot = p_t.get("slot", "ground");
+		// A slot may carry its own surface for the terrain ({"shader": "terrain", "globals", "fragment", "params",
+		// "textures"}): Terrain3D keeps its vertex stage and its height lookups, and the slot's code decides the
+		// surface from the place in the world and the ground's slope.
+		const Dictionary own = dict(material_specs, slot.utf8().get_data());
+		const bool own_surface = String(own.get("shader", "")) == "terrain";
+		if (own_surface) {
+			out["surface"] = own_terrain_surface(terrain_material, own, slot);
+		}
+		// Otherwise one ground texture from the slot's own maps. Terrain3D mixes more by painted control maps; none are painted here.
 		const Dictionary maps = dict(dict(material_specs, slot.utf8().get_data()), "maps");
 		Ref<Texture2D> albedo = maps.has("albedo") ? ResourceLoader::load(maps["albedo"]) : Ref<Resource>();
 		Ref<Texture2D> normal = maps.has("normal") ? ResourceLoader::load(maps["normal"]) : Ref<Resource>();
@@ -177,7 +251,7 @@ struct WorldBuild {
 			} else {
 				note(vformat("terrain: Terrain3D did not take the texture of slot '%s'; it shows its own checker", slot));
 			}
-		} else {
+		} else if (!own_surface) {
 			note(vformat("terrain: slot '%s' has no albedo texture; Terrain3D shows its own checker", slot));
 		}
 		terrain = t;

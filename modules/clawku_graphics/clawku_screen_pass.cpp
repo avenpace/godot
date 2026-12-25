@@ -438,6 +438,10 @@ void ClawkuScreenPass::_bind_methods() {
 
 ClawkuScreenPass::ClawkuScreenPass() {
 	set_effect_callback_type(EFFECT_CALLBACK_TYPE_POST_TRANSPARENT);
+	// The pass reads the picture's distances. With none of the engine's own effects on (no occlusion, no bounced
+	// light), the renderer gave it an empty distance buffer and every pixel read as sky; asking for the normal and
+	// roughness buffer makes the renderer lay the distances down first, as those effects do.
+	set_needs_normal_roughness(true);
 }
 
 ClawkuScreenPass::~ClawkuScreenPass() {

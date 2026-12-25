@@ -318,6 +318,8 @@ struct SceneBuild {
 		if (String(p_l.get("gi", "none")) == "sdfgi") {
 			if (forward) {
 				e->set_sdfgi_enabled(true);
+				// How strongly bounced light counts: once settled it can lift shade well past what the other engine shows.
+				e->set_sdfgi_energy(num(p_l, "gi_energy", 1.0));
 			} else {
 				notes.push_back("SDFGI needs the Forward+ renderer; ambient colour and fill lights stand in for bounced light.");
 			}

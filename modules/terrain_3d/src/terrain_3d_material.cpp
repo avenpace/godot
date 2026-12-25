@@ -773,8 +773,9 @@ void Terrain3DMaterial::_update_uniforms(const RID &p_material, const uint32_t p
 		RS->material_set_param(p_material, "_texture_array_albedo", _generated_dummy.get_rid());
 		RS->material_set_param(p_material, "_texture_array_normal", _generated_dummy.get_rid());
 
-		// Enable checkered view if texture_count is 0, disable if not
-		if (_debug_view_checkered == false) {
+		// Enable checkered view if texture_count is 0, disable if not.
+		// Clawku: not when the material carries its own shader, which decides the surface without textures.
+		if (_debug_view_checkered == false && !(_shader_override_enabled && _shader_override.is_valid())) {
 			set_show_checkered(true);
 			LOG(DEBUG, "No textures, enabling checkered view");
 		}
