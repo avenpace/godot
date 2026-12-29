@@ -517,9 +517,16 @@ struct SceneBuild {
 		}
 		const Array solids = p_plan.get("collision", Array());
 		if (!solids.is_empty()) {
-			StaticBody3D *body = memnew(StaticBody3D);
-			body->set_name("Collision");
+			// Taking a body with many shapes apart costs the square of their number (20 000: 3 s; in bodies of 500: 0.04 s),
+			// and each body keeps its own bounds: "Collision", "Collision2", ...
+			const int per_body = 500;
+			StaticBody3D *body = nullptr;
 			for (int k = 0; k < solids.size(); k++) {
+				if (k % per_body == 0) {
+					body = memnew(StaticBody3D);
+					body->set_name(k == 0 ? String("Collision") : vformat("Collision%d", k / per_body + 1));
+					node->add_child(body);
+				}
 				const Array s = solids[k];
 				CollisionShape3D *cs = memnew(CollisionShape3D);
 				Ref<BoxShape3D> shape;
@@ -530,7 +537,6 @@ struct SceneBuild {
 				body->add_child(cs);
 				count("solids", 1);
 			}
-			node->add_child(body);
 		}
 		if (p_lights) {
 			const Array lamps = p_plan.get("lights", Array());
