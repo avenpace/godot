@@ -219,7 +219,7 @@ void vertex() {
 	// Discard vertices for Holes. 1 lookup
 	ivec3 v_region = get_index_coord(start_pos);
 	uint control = floatBitsToUint(texelFetch(_control_maps, v_region, 0)).r;
-	bool hole = DECODE_HOLE(control);
+	bool hole = v_region.z != -1 && DECODE_HOLE(control);
 
 	vec3 displacement = vec3(0.);
 	// Show holes to all cameras except mouse camera (on exactly 1 layer)
@@ -237,7 +237,11 @@ void vertex() {
 		} else {
 			ivec3 coord_a = get_index_coord(start_pos);
 			ivec3 coord_b = get_index_coord(end_pos);
-			h = mix(texelFetch(_height_maps, coord_a, 0).r, texelFetch(_height_maps, coord_b, 0).r, vertex_lerp);
+			// Clawku: in the coarse rings these two places lie up to a whole ring step apart, so at the terrain's edge one of
+			// them can fall outside every region. A lookup there (layer -1) returned some region's heights and drew a wall.
+			coord_a = coord_a.z == -1 ? coord_b : coord_a;
+			coord_b = coord_b.z == -1 ? coord_a : coord_b;
+			h = coord_a.z == -1 ? 0.0 : mix(texelFetch(_height_maps, coord_a, 0).r, texelFetch(_height_maps, coord_b, 0).r, vertex_lerp);
 		}
 
 //INSERT: FLAT_VERTEX

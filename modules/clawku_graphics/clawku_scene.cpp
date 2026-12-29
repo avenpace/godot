@@ -368,6 +368,38 @@ struct SceneBuild {
 		p_root->add_child(body);
 	}
 
+	Ref<ArrayMesh> soup(const Dictionary &p_buffers) {
+		// Plain triangles from the plan (a folded sheet): three vertices each, faced along their normal.
+		const Array pv = p_buffers.get("vertices", Array());
+		const Array pn = p_buffers.get("normals", Array());
+		const Array pu = p_buffers.get("uv", Array());
+		const Array pu2 = p_buffers.get("uv2", Array());
+		PackedVector3Array vs, ns;
+		PackedVector2Array us, u2s;
+		const int n = pv.size() / 9;
+		for (int t = 0; t < n; t++) {
+			Vector3 v[3], nn[3];
+			Vector2 u[3], u2[3];
+			for (int k = 0; k < 3; k++) {
+				const int i = t * 3 + k;
+				v[k] = Vector3(pv[i * 3], pv[i * 3 + 1], pv[i * 3 + 2]);
+				nn[k] = Vector3(pn[i * 3], pn[i * 3 + 1], pn[i * 3 + 2]);
+				u[k] = Vector2(pu[i * 2], pu[i * 2 + 1]);
+				u2[k] = Vector2(pu2[i * 2], pu2[i * 2 + 1]);
+			}
+			const bool turn = (v[1] - v[0]).cross(v[2] - v[0]).dot(nn[0]) > 0.0; // front faces wind clockwise here
+			static const int same[3] = { 0, 1, 2 }, swapped[3] = { 0, 2, 1 };
+			const int *order = turn ? swapped : same;
+			for (int k = 0; k < 3; k++) {
+				vs.push_back(v[order[k]]);
+				ns.push_back(nn[order[k]]);
+				us.push_back(u[order[k]]);
+				u2s.push_back(u2[order[k]]);
+			}
+		}
+		return graphics->mesh_from_buffers(vs, ns, us, PackedInt32Array(), u2s, PackedColorArray(), true);
+	}
+
 	Ref<ArrayMesh> mesh(const Dictionary &p_part, int64_t &r_triangles) {
 		const Vector3 size = vec(p_part["size"]);
 		const String kind = p_part.get("shape", "box");
@@ -384,35 +416,7 @@ struct SceneBuild {
 				solid_volume += double(made.get("volume_m3", 0.0));
 			}
 		} else if (kind == "mesh") {
-			// Plain triangles from the plan (a folded sheet): three vertices each, faced along their normal.
-			const Array pv = p_part.get("vertices", Array());
-			const Array pn = p_part.get("normals", Array());
-			const Array pu = p_part.get("uv", Array());
-			const Array pu2 = p_part.get("uv2", Array());
-			PackedVector3Array vs, ns;
-			PackedVector2Array us, u2s;
-			const int n = pv.size() / 9;
-			for (int t = 0; t < n; t++) {
-				Vector3 v[3], nn[3];
-				Vector2 u[3], u2[3];
-				for (int k = 0; k < 3; k++) {
-					const int i = t * 3 + k;
-					v[k] = Vector3(pv[i * 3], pv[i * 3 + 1], pv[i * 3 + 2]);
-					nn[k] = Vector3(pn[i * 3], pn[i * 3 + 1], pn[i * 3 + 2]);
-					u[k] = Vector2(pu[i * 2], pu[i * 2 + 1]);
-					u2[k] = Vector2(pu2[i * 2], pu2[i * 2 + 1]);
-				}
-				const bool turn = (v[1] - v[0]).cross(v[2] - v[0]).dot(nn[0]) > 0.0; // front faces wind clockwise here
-				static const int same[3] = { 0, 1, 2 }, swapped[3] = { 0, 2, 1 };
-				const int *order = turn ? swapped : same;
-				for (int k = 0; k < 3; k++) {
-					vs.push_back(v[order[k]]);
-					ns.push_back(nn[order[k]]);
-					us.push_back(u[order[k]]);
-					u2s.push_back(u2[order[k]]);
-				}
-			}
-			m = graphics->mesh_from_buffers(vs, ns, us, PackedInt32Array(), u2s, PackedColorArray(), true);
+			m = soup(p_part);
 			if (m.is_null()) {
 				notes.push_back("A mesh part's buffers do not make a mesh; a small box stands in.");
 				m = graphics->box(Vector3(0.1, 0.1, 0.1), 0.0, 0);
@@ -454,64 +458,87 @@ struct SceneBuild {
 			int64_t triangles = 0;
 			const Ref<ArrayMesh> m = mesh(part, triangles);
 			const Vector<int> &list = rows[String(*key)];
-			Ref<MultiMesh> mm;
-			mm.instantiate();
-			mm->set_transform_format(MultiMesh::TRANSFORM_3D);
-			mm->set_use_colors(true);
-			mm->set_use_custom_data(true);
-			mm->set_mesh(m);
-			mm->set_instance_count(list.size());
+			const int tier = int(num(part, "tier", 1));
+			const String kind = part.get("shape", "box");
+			const double end = tier == 0 ? 0.0 : tier == 1 ? num(p_lod, "medium_end_m", 150.0) : num(p_lod, "small_end_m", 60.0);
+			// What the part is drawn as, from near to far: its own shape, then a plain stand-in beyond detail_end_m (no
+			// bevels, half the sides; small parts end before that matters) or the plan's own far forms.
+			struct Form {
+				double from = 0.0;
+				Ref<ArrayMesh> mesh;
+			};
+			LocalVector<Form> forms;
+			forms.push_back({ 0.0, m });
+			const double detail_end = num(p_lod, "detail_end_m", 0.0);
+			const Array far_forms = part.get("far", Array());
+			if (detail_end > 0.0 && tier < 2 && ((kind == "box" && num(part, "bevel", 0.0) > 0.0) || (kind == "cyl" && (num(part, "bevel", 0.0) > 0.0 || int(num(part, "sides", 12)) > 8)))) {
+				const Vector3 size = vec(part["size"]);
+				forms.push_back({ detail_end, kind == "cyl" ? graphics->cylinder(size, 0.0, MAX(6, int(num(part, "sides", 12)) / 2)) : graphics->box(size, 0.0, 0) });
+			}
+			for (int f = 0; f < far_forms.size(); f++) {
+				const Dictionary form = far_forms[f];
+				const double from = num(form, "from_m", 0.0);
+				if (from > forms[forms.size() - 1].from && (end <= 0.0 || from < end)) {
+					const Ref<ArrayMesh> made = soup(form);
+					if (made.is_valid()) {
+						forms.push_back({ from, made });
+					}
+				}
+			}
+			// The engine picks a form, and leaves out what is behind the camera, for a whole group at once, by the group's
+			// nearest edge. An asset as wide as a valley therefore stands in squares of cell_m, each a group of its own.
+			const double cell = num(p_lod, "cell_m", 0.0);
+			HashMap<Vector2i, Vector<int>> cells;
 			for (int k = 0; k < list.size(); k++) {
 				const Array r = instances[list[k]];
-				const Basis b = Basis(Vector3(0, 1, 0), Math::deg_to_rad(double(r[4]))) * Basis(Vector3(1, 0, 0), Math::deg_to_rad(double(r[5])));
-				mm->set_instance_transform(k, Transform3D(b, Vector3(r[1], r[2], r[3])));
-				mm->set_instance_color(k, Color(r[6], r[7], r[8]));
-				mm->set_instance_custom_data(k, Color(r[9], r[10], r[11], r[12]));
+				cells[cell > 0.0 ? Vector2i(int(Math::floor(double(r[1]) / cell)), int(Math::floor(double(r[3]) / cell))) : Vector2i()].push_back(list[k]);
 			}
-			MultiMeshInstance3D *mi = memnew(MultiMeshInstance3D);
-			const int tier = int(num(part, "tier", 1));
-			// A plain stand-in beyond detail_end_m: the same instances without bevels and with half the sides. Small
-			// parts (tier 2) end before that distance matters. The switch is per part of an asset, not per instance.
-			const double detail_end = num(p_lod, "detail_end_m", 0.0);
-			const String kind = part.get("shape", "box");
-			const bool simpler = detail_end > 0.0 && tier < 2 && ((kind == "box" && num(part, "bevel", 0.0) > 0.0) || (kind == "cyl" && (num(part, "bevel", 0.0) > 0.0 || int(num(part, "sides", 12)) > 8)));
-			if (simpler) {
-				const Vector3 size = vec(part["size"]);
-				Ref<ArrayMesh> plain = kind == "cyl" ? graphics->cylinder(size, 0.0, MAX(6, int(num(part, "sides", 12)) / 2)) : graphics->box(size, 0.0, 0);
-				Ref<MultiMesh> far = mm->duplicate();
-				far->set_mesh(plain);
-				MultiMeshInstance3D *fi = memnew(MultiMeshInstance3D);
-				fi->set_name(vformat("%s_%s_%d_far", String(part["slot"]), kind, index));
-				fi->set_multimesh(far);
-				fi->set_material_override(material(part["slot"]));
-				fi->set_meta("clawku_part", *key);
-				fi->set_meta("clawku_slot", part["slot"]);
-				fi->set_meta("clawku_tier", tier);
-				fi->set_meta("clawku_lod", 1);
-				fi->set_visibility_range_begin(detail_end);
-				if (tier == 1) {
-					fi->set_visibility_range_end(num(p_lod, "medium_end_m", 150.0));
+			int at_cell = 0;
+			for (const KeyValue<Vector2i, Vector<int>> &group : cells) {
+				Ref<MultiMesh> mm;
+				mm.instantiate();
+				mm->set_transform_format(MultiMesh::TRANSFORM_3D);
+				mm->set_use_colors(true);
+				mm->set_use_custom_data(true);
+				mm->set_mesh(m);
+				mm->set_instance_count(group.value.size());
+				for (int k = 0; k < group.value.size(); k++) {
+					const Array r = instances[group.value[k]];
+					const Basis b = Basis(Vector3(0, 1, 0), Math::deg_to_rad(double(r[4]))) * Basis(Vector3(1, 0, 0), Math::deg_to_rad(double(r[5])));
+					mm->set_instance_transform(k, Transform3D(b, Vector3(r[1], r[2], r[3])));
+					mm->set_instance_color(k, Color(r[6], r[7], r[8]));
+					mm->set_instance_custom_data(k, Color(r[9], r[10], r[11], r[12]));
 				}
-				node->add_child(fi);
-				mi->set_visibility_range_end(detail_end);
-				count("lod_parts", 1);
+				const String where = cells.size() > 1 ? vformat("_c%d", at_cell) : String();
+				for (uint32_t f = 0; f < forms.size(); f++) {
+					Ref<MultiMesh> drawn = mm;
+					if (f > 0) {
+						drawn = mm->duplicate();
+						drawn->set_mesh(forms[f].mesh);
+						count("lod_parts", 1);
+					}
+					MultiMeshInstance3D *mi = memnew(MultiMeshInstance3D);
+					mi->set_name(vformat("%s_%s_%d", String(part["slot"]), kind, index) + where + (f == 0 ? String() : f == 1 ? String("_far") : vformat("_far%d", f)));
+					mi->set_multimesh(drawn);
+					mi->set_material_override(material(part["slot"]));
+					mi->set_meta("clawku_part", *key);
+					mi->set_meta("clawku_slot", part["slot"]);
+					mi->set_meta("clawku_tier", tier);
+					if (f > 0) {
+						mi->set_meta("clawku_lod", int(f)); // the same pieces drawn another way: not to be counted again
+						mi->set_visibility_range_begin(forms[f].from);
+					}
+					mi->set_visibility_range_end(f + 1 < forms.size() ? forms[f + 1].from : end);
+					if (tier == 2) {
+						mi->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
+					}
+					node->add_child(mi);
+				}
+				at_cell++;
+				count("draw_calls", 1);
 			}
-			mi->set_name(vformat("%s_%s_%d", String(part["slot"]), String(part["shape"]), index));
-			mi->set_multimesh(mm);
-			mi->set_material_override(material(part["slot"]));
-			mi->set_meta("clawku_part", *key);
-			mi->set_meta("clawku_slot", part["slot"]);
-			mi->set_meta("clawku_tier", tier);
-			if (tier == 1 && !simpler) {
-				mi->set_visibility_range_end(num(p_lod, "medium_end_m", 150.0));
-			} else if (tier == 2) {
-				mi->set_visibility_range_end(num(p_lod, "small_end_m", 60.0));
-				mi->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
-			}
-			node->add_child(mi);
 			index++;
 			count("parts", 1);
-			count("draw_calls", 1);
 			count("instances", list.size());
 			count("triangles", triangles * list.size());
 		}
