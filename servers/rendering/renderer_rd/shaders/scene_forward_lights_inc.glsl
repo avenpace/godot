@@ -432,7 +432,10 @@ half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_
 	if (blocker_count > 0.0) {
 		//blockers found, do soft shadow
 		blocker_average /= blocker_count;
-		float penumbra = (-pssm_coord.z + blocker_average) / (1.0 - blocker_average);
+		// Clawku: tex_scale is the sun's disc seen over the whole way from the map's near plane to this place, so the share of
+		// it that blurs the shadow is the share of that way behind the blocker. The way to the blocker stood here instead:
+		// zero for a caster flattened on to the near plane, and the shadows of far buildings under a low sun vanished.
+		float penumbra = (blocker_average - pssm_coord.z) / max(1.0 - pssm_coord.z, 0.00001);
 		tex_scale *= penumbra;
 
 		float s = 0.0;
