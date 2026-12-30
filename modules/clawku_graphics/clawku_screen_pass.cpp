@@ -7,6 +7,7 @@
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
+#include "core/string/char_utils.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
@@ -16,7 +17,6 @@
 
 namespace {
 
-// Everything before the agent's code. `#line 1` makes the compiler count lines in the agent's code.
 const char *PASS_HEAD = R"(#version 450
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(rgba16f, set = 0, binding = 0) uniform restrict writeonly image2D clawku_out;
@@ -68,7 +68,38 @@ vec3 world_ray(vec2 uv) {
 vec3 world_position(vec2 uv) {
 	return camera_position() + world_direction(view_position(uv));
 }
-#line 1
+vec4 coarse(vec2 uv);
+)";
+
+const char *COARSE_STUB = R"(
+vec4 coarse(vec2 uv) {
+	return vec4(0.0);
+}
+)";
+
+const char *COARSE_SAMPLE = R"(
+layout(set = 0, binding = 4) uniform sampler2D clawku_coarse;
+vec4 coarse(vec2 uv) {
+	ivec2 size = textureSize(clawku_coarse, 0);
+	vec2 pos = uv * vec2(size) - 0.5;
+	ivec2 base = ivec2(floor(pos));
+	vec2 f = fract(pos);
+	// Cap the distance so two samples of sky agree even at an infinite far plane.
+	float d = min(scene_depth_m(uv), 1e6);
+	vec4 sum = vec4(0.0);
+	float weights = 0.0;
+	for (int y = 0; y < 2; y++) {
+		for (int x = 0; x < 2; x++) {
+			ivec2 at = clamp(base + ivec2(x, y), ivec2(0), size - 1);
+			float di = min(scene_depth_m((vec2(at) + 0.5) / vec2(size)), 1e6);
+			float w = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
+			w /= 0.02 + abs(di - d) / max(d, 0.001);
+			sum += w * texelFetch(clawku_coarse, at, 0);
+			weights += w;
+		}
+	}
+	return sum / weights;
+}
 )";
 
 const char *PASS_TAIL = R"(
@@ -77,7 +108,7 @@ void main() {
 	if (at.x >= int(clawku.u_size.x) || at.y >= int(clawku.u_size.y)) {
 		return;
 	}
-	imageStore(clawku_out, at, screen_pass((vec2(at) + 0.5) / clawku.u_size) + clawku_camera.at * 0.0);
+	imageStore(clawku_out, at, $pass((vec2(at) + 0.5) / clawku.u_size) + clawku_camera.at * 0.0);
 }
 )";
 
@@ -112,6 +143,62 @@ struct CopyConstants {
 	float pad[2];
 };
 
+String next_token(const String &p_code, int &r_at) {
+	const char32_t *s = p_code.get_data();
+	while (r_at < p_code.length()) {
+		if (is_whitespace(s[r_at])) {
+			r_at++;
+		} else if (s[r_at] == '/' && s[r_at + 1] == '/') {
+			while (s[r_at] && !is_linebreak(s[r_at])) {
+				r_at++;
+			}
+		} else if (s[r_at] == '/' && s[r_at + 1] == '*') {
+			const int end = p_code.find("*/", r_at + 2);
+			r_at = end < 0 ? p_code.length() : end + 2;
+		} else {
+			const int start = r_at++;
+			if (is_ascii_identifier_char(s[start])) {
+				while (is_ascii_identifier_char(s[r_at])) {
+					r_at++;
+				}
+			}
+			return p_code.substr(start, r_at - start);
+		}
+	}
+	return String();
+}
+
+bool defines_coarse_pass(const String &p_code) {
+	if (!p_code.contains("coarse_pass")) {
+		return false;
+	}
+	int at = 0;
+	while (at < p_code.length()) {
+		if (next_token(p_code, at) != "coarse_pass" || next_token(p_code, at) != "(") {
+			continue;
+		}
+		// A call or a prototype has no body after the closing parenthesis.
+		int depth = 1;
+		while (depth && at < p_code.length()) {
+			const String token = next_token(p_code, at);
+			if (token == "(") {
+				depth++;
+			} else if (token == ")") {
+				depth--;
+			}
+		}
+		if (next_token(p_code, at) == "{") {
+			return true;
+		}
+	}
+	return false;
+}
+
+String wrap_pass(const String &p_code, bool p_sample_coarse, const char *p_function) {
+	// Count compiler errors from the first line of the agent's code.
+	return String(PASS_HEAD) + (p_sample_coarse ? COARSE_SAMPLE : COARSE_STUB) + "#line 1\n" + p_code + String(PASS_TAIL).replace("$pass", p_function);
+}
+
 // "ERROR: 0:12: 'x' : undeclared identifier" -> line 12 and the text after it.
 void read_compiler_error(const String &p_error, Dictionary &r_out) {
 	int line = 0;
@@ -133,10 +220,27 @@ void read_compiler_error(const String &p_error, Dictionary &r_out) {
 	r_out["message"] = message;
 }
 
+bool compile_passes(RenderingDevice *p_rd, const String &p_code, bool p_has_coarse, RenderingDevice::ShaderStageSPIRVData &r_full, RenderingDevice::ShaderStageSPIRVData &r_coarse, Dictionary &r_result) {
+	auto compile = [&](const String &p_source, RenderingDevice::ShaderStageSPIRVData &r_stage) {
+		String error;
+		r_stage.shader_stage = RenderingDevice::SHADER_STAGE_COMPUTE;
+		r_stage.spirv = p_rd->shader_compile_spirv_from_source(RenderingDevice::SHADER_STAGE_COMPUTE, p_source, RenderingDevice::SHADER_LANGUAGE_GLSL, &error, false);
+		if (r_stage.spirv.is_empty() || !error.is_empty()) {
+			read_compiler_error(error.is_empty() ? String("The compiler produced nothing.") : error, r_result);
+			return false;
+		}
+		return true;
+	};
+	if (p_has_coarse && !compile(wrap_pass(p_code, false, "coarse_pass"), r_coarse)) {
+		return false;
+	}
+	return compile(wrap_pass(p_code, p_has_coarse, "screen_pass"), r_full);
+}
+
 } // namespace
 
 String ClawkuScreenPass::wrap(const String &p_code) {
-	return String(PASS_HEAD) + p_code + String(PASS_TAIL);
+	return wrap_pass(p_code, defines_coarse_pass(p_code), "screen_pass");
 }
 
 Dictionary ClawkuScreenPass::check(const String &p_code) {
@@ -149,10 +253,8 @@ Dictionary ClawkuScreenPass::check(const String &p_code) {
 		out["skipped"] = true;
 		return out;
 	}
-	String error;
-	const Vector<uint8_t> spirv = rd->shader_compile_spirv_from_source(RenderingDevice::SHADER_STAGE_COMPUTE, wrap(p_code), RenderingDevice::SHADER_LANGUAGE_GLSL, &error, false);
-	if (spirv.is_empty() || !error.is_empty()) {
-		read_compiler_error(error.is_empty() ? String("The compiler produced nothing.") : error, out);
+	RenderingDevice::ShaderStageSPIRVData full_stage, coarse_stage;
+	if (!compile_passes(rd, p_code, defines_coarse_pass(p_code), full_stage, coarse_stage, out)) {
 		return out;
 	}
 	out["ok"] = true;
@@ -160,7 +262,7 @@ Dictionary ClawkuScreenPass::check(const String &p_code) {
 	return out;
 }
 
-void ClawkuScreenPass::_free_rids(RID p_shader, RID p_copy_shader, RID p_sampler, RID p_depth_sampler, RID p_camera_buffer) {
+void ClawkuScreenPass::_free_rids(RID p_shader, RID p_coarse_shader, RID p_copy_shader, RID p_sampler, RID p_depth_sampler, RID p_camera_buffer) {
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	if (!rd) {
 		return;
@@ -168,6 +270,9 @@ void ClawkuScreenPass::_free_rids(RID p_shader, RID p_copy_shader, RID p_sampler
 	// Freeing a shader frees the pipelines made from it.
 	if (p_shader.is_valid()) {
 		rd->free_rid(p_shader);
+	}
+	if (p_coarse_shader.is_valid()) {
+		rd->free_rid(p_coarse_shader);
 	}
 	if (p_copy_shader.is_valid()) {
 		rd->free_rid(p_copy_shader);
@@ -196,27 +301,35 @@ void ClawkuScreenPass::_rebuild() {
 		shader = RID();
 		pipeline = RID();
 	}
+	if (coarse_shader.is_valid()) {
+		rd->free_rid(coarse_shader);
+		coarse_shader = RID();
+		coarse_pipeline = RID();
+	}
+	const bool has_coarse = defines_coarse_pass(source);
 	Dictionary result;
 	result["ok"] = false;
 	result["line"] = 0;
 	result["ran"] = false;
+	result["coarse"] = has_coarse;
+	RenderingDevice::ShaderStageSPIRVData full_stage, coarse_stage;
 	if (source.strip_edges().is_empty()) {
 		result["message"] = "No code.";
-	} else {
-		String error;
-		RenderingDevice::ShaderStageSPIRVData stage;
-		stage.shader_stage = RenderingDevice::SHADER_STAGE_COMPUTE;
-		stage.spirv = rd->shader_compile_spirv_from_source(RenderingDevice::SHADER_STAGE_COMPUTE, wrap(source), RenderingDevice::SHADER_LANGUAGE_GLSL, &error, false);
-		if (stage.spirv.is_empty() || !error.is_empty()) {
-			read_compiler_error(error.is_empty() ? String("The compiler produced nothing.") : error, result);
-		} else {
-			shader = rd->shader_create_from_spirv({ stage }, "ClawkuScreenPass");
+	} else if (compile_passes(rd, source, has_coarse, full_stage, coarse_stage, result)) {
+		if (has_coarse) {
+			coarse_shader = rd->shader_create_from_spirv({ coarse_stage }, "ClawkuScreenPassCoarse");
+			if (coarse_shader.is_valid()) {
+				coarse_pipeline = rd->compute_pipeline_create(coarse_shader);
+			}
+		}
+		if (!has_coarse || coarse_pipeline.is_valid()) {
+			shader = rd->shader_create_from_spirv({ full_stage }, "ClawkuScreenPass");
 			if (shader.is_valid()) {
 				pipeline = rd->compute_pipeline_create(shader);
 			}
-			result["ok"] = pipeline.is_valid();
-			result["message"] = pipeline.is_valid() ? String() : String("The renderer refused the compiled pass.");
 		}
+		result["ok"] = pipeline.is_valid();
+		result["message"] = pipeline.is_valid() ? String() : String("The renderer refused the compiled pass.");
 	}
 	if (!copy_shader.is_valid()) {
 		String error;
@@ -280,6 +393,14 @@ void ClawkuScreenPass::_call_render_callback(int p_effect_callback_type, const R
 	static const StringName work_name("work");
 	if (!buffers->has_texture(context, work_name)) {
 		buffers->create_texture(context, work_name, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice::TEXTURE_USAGE_STORAGE_BIT);
+	}
+	static const StringName coarse_name("coarse");
+	Size2i coarse_size;
+	if (coarse_pipeline.is_valid()) {
+		coarse_size = Size2i((size.x + 1) / 2, (size.y + 1) / 2);
+		if (!buffers->has_texture(context, coarse_name)) {
+			buffers->create_texture(context, coarse_name, RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT, RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice::TEXTURE_USAGE_STORAGE_BIT, RenderingDevice::TEXTURE_SAMPLES_1, coarse_size, 0, 1, true);
+		}
 	}
 	const Projection projection = scene_data->get_cam_projection();
 	PassConstants constants;
@@ -352,14 +473,34 @@ void ClawkuScreenPass::_call_render_callback(int p_effect_callback_type, const R
 		const RID depth = buffers->get_depth_texture(view);
 		const RID work = buffers->get_texture_slice(context, work_name, view, 0);
 
-		// The agent's function reads the picture and writes the work texture...
 		RenderingDevice::Uniform u_work(RenderingDevice::UNIFORM_TYPE_IMAGE, 0, work);
 		RenderingDevice::Uniform u_color(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ sampler, color }));
 		RenderingDevice::Uniform u_depth(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ depth_sampler, depth }));
 		RenderingDevice::Uniform u_camera(RenderingDevice::UNIFORM_TYPE_UNIFORM_BUFFER, 3, camera_buffer);
+		RID full_set;
+		if (coarse_pipeline.is_valid()) {
+			const RID coarse = buffers->get_texture_slice(context, coarse_name, view, 0);
+			RenderingDevice::Uniform u_coarse_out(RenderingDevice::UNIFORM_TYPE_IMAGE, 0, coarse);
+			PassConstants coarse_constants = constants;
+			coarse_constants.size[0] = coarse_size.x;
+			coarse_constants.size[1] = coarse_size.y;
+			RenderingDevice::ComputeListID coarse_list = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(coarse_list, coarse_pipeline);
+			rd->compute_list_bind_uniform_set(coarse_list, cache->get_cache(coarse_shader, 0, u_coarse_out, u_color, u_depth, u_camera), 0);
+			rd->compute_list_set_push_constant(coarse_list, &coarse_constants, sizeof(PassConstants));
+			rd->compute_list_dispatch(coarse_list, (coarse_size.x + 7) / 8, (coarse_size.y + 7) / 8, 1);
+			rd->compute_list_end();
+
+			RenderingDevice::Uniform u_coarse(RenderingDevice::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ sampler, coarse }));
+			full_set = cache->get_cache(shader, 0, u_work, u_color, u_depth, u_camera, u_coarse);
+		} else {
+			full_set = cache->get_cache(shader, 0, u_work, u_color, u_depth, u_camera);
+		}
+
+		// The agent's function reads the picture and writes the work texture...
 		RenderingDevice::ComputeListID list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, pipeline);
-		rd->compute_list_bind_uniform_set(list, cache->get_cache(shader, 0, u_work, u_color, u_depth, u_camera), 0);
+		rd->compute_list_bind_uniform_set(list, full_set, 0);
 		rd->compute_list_set_push_constant(list, &constants, sizeof(PassConstants));
 		rd->compute_list_dispatch(list, groups_x, groups_y, 1);
 		rd->compute_list_end();
@@ -437,6 +578,7 @@ void ClawkuScreenPass::_bind_methods() {
 }
 
 ClawkuScreenPass::ClawkuScreenPass() {
+	status["coarse"] = false;
 	set_effect_callback_type(EFFECT_CALLBACK_TYPE_POST_TRANSPARENT);
 	// The pass reads the picture's distances. With none of the engine's own effects on (no occlusion, no bounced
 	// light), the renderer gave it an empty distance buffer and every pixel read as sky; asking for the normal and
@@ -445,7 +587,7 @@ ClawkuScreenPass::ClawkuScreenPass() {
 }
 
 ClawkuScreenPass::~ClawkuScreenPass() {
-	if (shader.is_valid() || copy_shader.is_valid() || sampler.is_valid()) {
-		RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&ClawkuScreenPass::_free_rids).bind(shader, copy_shader, sampler, depth_sampler, camera_buffer));
+	if (shader.is_valid() || coarse_shader.is_valid() || copy_shader.is_valid() || sampler.is_valid()) {
+		RenderingServer::get_singleton()->call_on_render_thread(callable_mp_static(&ClawkuScreenPass::_free_rids).bind(shader, coarse_shader, copy_shader, sampler, depth_sampler, camera_buffer));
 	}
 }

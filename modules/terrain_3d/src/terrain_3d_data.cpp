@@ -13,7 +13,7 @@ void Terrain3DData::_clear() {
 	LOG(INFO, "Clearing data");
 	_region_map_dirty = true;
 	_region_map.clear();
-	_region_map.resize(REGION_MAP_SIZE * REGION_MAP_SIZE);
+	_region_map.resize_initialized(REGION_MAP_SIZE * REGION_MAP_SIZE);
 	_regions.clear();
 	// Set every entry in the region pointer table to null. Only the table changes; _regions.clear()
 	// above released the regions themselves.
@@ -114,7 +114,7 @@ void Terrain3DData::initialize(Terrain3D *p_terrain) {
 	LOG(INFO, "Initializing data");
 	bool prev_initialized = _terrain != nullptr;
 	_terrain = p_terrain;
-	_region_map.resize(REGION_MAP_SIZE * REGION_MAP_SIZE);
+	_region_map.resize_initialized(REGION_MAP_SIZE * REGION_MAP_SIZE);
 	_vertex_spacing = _terrain->get_vertex_spacing();
 	_region_size = _terrain->get_region_size();
 	_region_sizev = V2I(_region_size);
@@ -637,7 +637,9 @@ void Terrain3DData::update_maps(const MapType p_map_type, const bool p_all_regio
 		validate_region_ptrs();
 #endif
 		_region_map.clear();
-		_region_map.resize(REGION_MAP_SIZE * REGION_MAP_SIZE);
+		// Clawku: as an extension resize() filled new places with 0 (no region); inside the engine it leaves what was in memory,
+		// and the shader drew this terrain's own tiles, in no order, all the way to the horizon.
+		_region_map.resize_initialized(REGION_MAP_SIZE * REGION_MAP_SIZE);
 		int32_t *region_map_ptr = _region_map.ptrw();
 		_region_map_dirty = false;
 		_region_locations = TypedArray<Vector2i>(); // enforce new pointer

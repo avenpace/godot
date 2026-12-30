@@ -14,6 +14,11 @@
 // on screen), `scene_depth_m(uv)` (metres from the camera), `view_position(uv)` (metres, camera space), and read
 // `pixel` (one pixel in UV), `time` (seconds) and `p0`..`p3` (four free vec4 numbers). It runs as a compute pass on
 // the renderer's own colour buffer, after transparent surfaces and before tone mapping.
+//
+// The code may also define `vec4 coarse_pass(vec2 uv)` for the soft part of the picture. It runs first at half
+// width and height, with `pixel` the size of one coarse pixel. In `screen_pass`, `coarse(uv)` blends the four
+// nearest coarse pixels, giving less weight to those at a different distance from the camera.
+//
 // Needs a RenderingDevice renderer with a 16-bit float colour buffer (Forward+); elsewhere it does nothing and
 // `get_status()` says so.
 class ClawkuScreenPass : public CompositorEffect {
@@ -30,6 +35,8 @@ class ClawkuScreenPass : public CompositorEffect {
 	// Render thread only.
 	RID shader;
 	RID pipeline;
+	RID coarse_shader;
+	RID coarse_pipeline;
 	RID copy_shader;
 	RID copy_pipeline;
 	RID sampler;
@@ -37,14 +44,14 @@ class ClawkuScreenPass : public CompositorEffect {
 	RID camera_buffer; // where the camera stands and how it is turned, in the world
 
 	void _rebuild();
-	static void _free_rids(RID p_shader, RID p_copy_shader, RID p_sampler, RID p_depth_sampler, RID p_camera_buffer);
+	static void _free_rids(RID p_shader, RID p_coarse_shader, RID p_copy_shader, RID p_sampler, RID p_depth_sampler, RID p_camera_buffer);
 
 protected:
 	static void _bind_methods();
 	virtual void _call_render_callback(int p_effect_callback_type, const RenderData *p_render_data) override;
 
 public:
-	// The GLSL the agent's code is wrapped in, and the number of lines before the agent's first line.
+	// The full-size shader with the agent's code in it.
 	static String wrap(const String &p_code);
 	// Compile with the renderer's own compiler: {ok, line, message}. The line is counted in the agent's code.
 	static Dictionary check(const String &p_code);
@@ -55,7 +62,7 @@ public:
 	Vector4 get_param(int p_index) const;
 	void set_fixed_time(double p_seconds);
 	double get_fixed_time() const;
-	// {ok, line, message, ran, skipped}: what happened the last time the pass was built or drawn.
+	// {ok, line, message, coarse, ran, skipped}: what happened the last time the pass was built or drawn.
 	Dictionary get_status() const;
 
 	ClawkuScreenPass();
