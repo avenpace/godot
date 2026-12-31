@@ -529,7 +529,7 @@ struct SceneBuild {
 						mi->set_visibility_range_begin(forms[f].from);
 					}
 					mi->set_visibility_range_end(f + 1 < forms.size() ? forms[f + 1].from : end);
-					if (tier == 2) {
+					if (tier == 2 && !bool(part.get("shadow", false))) { // small parts throw none unless they ask for it (a bush, a trunk)
 						mi->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
 					}
 					node->add_child(mi);
